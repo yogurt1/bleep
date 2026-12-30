@@ -1,0 +1,108 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+/// Photos and album covers: decoded once, kept in memory, cut and scaled for each view.
+namespace bleep.still
+
+/// Longer sides are scaled down to this on loading, so a huge photo cannot use up the memory.
+const MAX_SIDE: u64 = 8192
+
+/// What a look at the start of a stream found.
+pub struct First {
+    /// 2 stands for more.
+    pictures: u32,
+    image: Option<image.Image>,
+}
+
+/// Counts the pictures in `stream` up to two, and decodes the only one. In one pass, because
+/// photos cannot be rewound.
+pub fn first(f: bleep.av.Format, stream: i32) -> First needs { bleep.av.AvSys } {
+    let out = First { pictures: 0, image: .None }
+    let .Some(d) = bleep.av.AvSys.decoder(f, stream) else { return out }
+    defer bleep.av.AvSys.decoder_free(d)
+    let .Some(p) = bleep.av.AvSys.packet_alloc() else { return out }
+    defer bleep.av.AvSys.packet_free(p)
+    while out.pictures < 2 && bleep.av.AvSys.read_packet(f, p) >= 0 {
+        if bleep.av.AvSys.packet_stream(p) == stream {
+            if out.pictures == 0 { let _ = bleep.av.AvSys.send_packet(d, .Some(p)) }
+            out.pictures += 1
+        }
+        bleep.av.AvSys.packet_unref(p)
+    }
+    if out.pictures == 1 { out.image = decoded(d) }
+    out
+}
+
+/// The picture embedded in a song.
+pub fn cover(f: bleep.av.Format, stream: i32) -> Option<image.Image> needs { bleep.av.AvSys } {
+    let .Some(d) = bleep.av.AvSys.decoder(f, stream) else { return .None }
+    defer bleep.av.AvSys.decoder_free(d)
+    let _ = bleep.av.AvSys.send_packet(d, .Some(bleep.av.AvSys.cover(f, stream)))
+    decoded(d)
+}
+
+/// The one picture given to `d`.
+priv fn decoded(d: bleep.av.Decoder) -> Option<image.Image> needs { bleep.av.AvSys } {
+    let .Some(fr) = bleep.av.AvSys.frame_alloc() else { return .None }
+    defer bleep.av.AvSys.frame_free(fr)
+    let _ = bleep.av.AvSys.send_packet(d, .None)
+    if bleep.av.AvSys.receive_frame(d, fr) < 0 { return .None }
+    full(fr)
+}
+
+/// The decoded frame as upright RGBA.
+priv fn full(fr: bleep.av.Frame) -> Option<image.Image> needs { bleep.av.AvSys } {
+    let .Some(scaler) = bleep.av.AvSys.scaler() else { return .None }
+    defer bleep.av.AvSys.scaler_free(scaler)
+    let size = bleep.av.AvSys.frame_size(fr)
+    let w = size >> 32
+    let h = size & 0xFFFF_FFFF
+    let long = std.num.max(w, h)
+    if long > MAX_SIDE {
+        w = std.num.max(w * MAX_SIDE / long, 1)
+        h = std.num.max(h * MAX_SIDE / long, 1)
+    }
+    let pixels: Vec<u8> = Vec.filled<u8>(w * h * 4, 0)
+    if bleep.av.AvSys.scale(scaler, fr, w.to_u32(), h.to_u32(), 4, mut pixels.slice_mut(0, w * h * 4)) != 0 { return .None }
+    let p = bleep.picture.turned(bleep.picture.Picture { w: w.to_u32(), h: h.to_u32(), bpp: 4, pixels }, bleep.av.AvSys.frame_turns(fr))
+    .Some(image.Image { w: p.w, h: p.h, pixels: p.pixels })
+}
+
+/// Which part of a picture is on screen. The centre is in thousandths of its size.
+@derive(Copy, std.Eq, std.Show)
+pub struct View { zoom: u32 = 100, x: i32 = 500, y: i32 = 500 }
+
+const ZOOMS: [u32; 8] = [100, 125, 150, 200, 300, 400, 600, 800]
+
+pub fn View.zoomed(v: View, by: i32) -> View {
+    let at: i32 = 0
+    for i in 0..ZOOMS.len { if ZOOMS[i] <= v.zoom { at = i.to_i32() } }
+    let next = std.num.clamp(at + by, 0, ZOOMS.len.to_i32() - 1)
+    View { zoom: ZOOMS[next.to_u64()], ..v }.moved(0, 0)
+}
+
+/// Moves by tenths of what is visible, stopping at the edges.
+pub fn View.moved(v: View, x: i32, y: i32) -> View {
+    let step = std.num.max(10_000 / v.zoom.to_i32(), 1)
+    let edge = 50_000 / v.zoom.to_i32()
+    View {
+        zoom: v.zoom,
+        x: std.num.clamp(v.x + x * step, edge, 1000 - edge),
+        y: std.num.clamp(v.y + y * step, edge, 1000 - edge),
+    }
+}
+
+/// The part of a `w` by `h` picture that `v` shows in `room`. Zooming in fills the room before it cuts.
+pub fn View.part(v: View, w: u32, h: u32, room: bleep.picture.Room) -> image.Rect {
+    let base = bleep.picture.fit(w, h, room, std.u64.MAX)
+    let (x, cw) = cut(w, base.w, room.cols * room.cell_w, v.zoom, v.x)
+    let (y, ch) = cut(h, base.h, room.rows * room.cell_h, v.zoom, v.y)
+    image.Rect { x, y, w: cw, h: ch }
+}
+
+/// One side of that: `full` source pixels take `shown` screen pixels at 100 %, and `space` are free.
+priv fn cut(full: u32, shown: u32, space: u32, zoom: u32, mid: i32) -> (u32, u32) {
+    let all = full.to_u64()
+    let grown = std.num.max(shown.to_u64() * zoom.to_u64() / 100, 1)
+    let len = std.num.clamp(all * space.to_u64() / grown, 1, all)
+    let from = std.num.clamp(all.to_i64() * mid.to_i64() / 1000 - (len / 2).to_i64(), 0, (all - len).to_i64())
+    (from.to_u32(), len.to_u32())
+}

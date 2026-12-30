@@ -1,0 +1,46 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+/// `bleep FILE`: shows a picture, or plays a film or a song, in the terminal.
+/// Exits 1 when it cannot, 2 on bad usage.
+namespace bleep
+
+const USAGE: str = "usage: bleep FILE\n\nShows a picture, or plays a film or a song. Press ? inside for the keys."
+
+fn run(args: [str]) -> u8
+    needs { av.AvSys, sound.AudioSys, terminal.HostSys, std.os.Libc, std.os.ExitCleanup, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.mem.Arena, std.tasks.Tasks }
+{
+    if args.len == 1 && (args[0] == "--help" || args[0] == "-h") {
+        std.sys.Stdio.write_out("$USAGE\n") catch { _ => {} }
+        return 0
+    }
+    if args.len != 1 {
+        std.sys.Stdio.eprintln(USAGE)
+        return 2
+    }
+    av.AvSys.log_level(av.LOG_QUIET)
+    let m = media.read(args[0]) catch {
+        media.Fault.Unreadable => { std.sys.Stdio.eprintln("bleep: cannot read ${args[0]}"); return 1 }
+        media.Fault.Empty => { std.sys.Stdio.eprintln("bleep: nothing to show in ${args[0]}"); return 1 }
+    }
+    if m.audio >= 0 && sound.AudioSys.open(sound.RATE, sound.RING_FRAMES) != 0 {
+        if m.mode == .Audio {
+            std.sys.Stdio.eprintln("bleep: no sound output found")
+            return 1
+        }
+        // A film without sound is still worth watching.
+        m.audio = -1
+    }
+    defer sound.AudioSys.close()
+    let h = terminal.Host.open_options(terminal.HostOptions { mouse: false })
+    if h.is_tty() { player.play(m, mut h) }
+    let was_tty = h.is_tty()
+    let _ = terminal.Host.close(move h)
+    if !was_tty {
+        std.sys.Stdio.eprintln("bleep: needs a terminal")
+        return 1
+    }
+    0
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.os.Libc, std.os.ExitCleanup, terminal.HostSys, av.AvSys, sound.AudioSys, std.tasks.PoolTasks, std.mem.Arena } { run(std.os.args()) }
+}

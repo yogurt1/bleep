@@ -1,0 +1,491 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+/// The interactive session: keys in, pictures, sound and text out.
+namespace bleep.player
+
+pub struct Track {
+    name: str,
+    /// The stream inside the file, -1 when the track is the file at `path`.
+    stream: i32,
+    path: str,
+}
+
+/// What to play. Streams are -1 when there is none.
+pub struct Media {
+    path: str,
+    title: str,
+    artist: str,
+    album: str,
+    duration_ms: Option<i64>,
+    mode: bleep.keys.Mode,
+    video: i32,
+    audio: i32,
+    /// The photo itself, or an album cover.
+    still: Option<image.Image>,
+    tracks: Vec<Track>,
+    /// Index of the track to start with, -1 for none.
+    track: i64,
+}
+
+const SPEEDS: [u32; 8] = [25, 50, 75, 100, 125, 150, 175, 200]
+const NS_PER_MS: u64 = 1_000_000
+const SOUND_TICKS_PER_MS: u64 = 48
+/// Enough for 720p. The terminal stretches it to the window.
+const LOCAL_PIXELS: u64 = 921_600
+/// For a terminal on this machine that cannot read files: every picture travels as text.
+const DIRECT_PIXELS: u64 = 409_600
+/// The same over SSH, where the text also has to cross the network.
+const REMOTE_PIXELS: u64 = 129_600
+/// Image ids alternate, so the old picture stays up until the new one is in place.
+const IMAGE_IDS: u32 = 0x62_6C_00
+
+struct Shot { ms: i64, w: u32, h: u32, picture: bleep.picture.Picture }
+
+struct Session {
+    speed: u64,
+    volume: u32,
+    muted: bool,
+    paused: bool,
+    ended: bool,
+    help: bool,
+    g_before: bool,
+    clock: bleep.clock.Clock,
+    heard: bleep.clock.Heard,
+    /// The sound card keeps time. Otherwise the system clock does.
+    by_ear: bool,
+    has_sound: bool,
+    has_video: bool,
+    sound_gen: u32,
+    sound_end: Option<u64>,
+    video_gen: u32,
+    video_done: bool,
+    /// The next picture is shown whatever its time.
+    fresh: bool,
+    next: Option<Shot>,
+    now: Option<Shot>,
+    view: bleep.still.View,
+    cues: Vec<bleep.subs.Cue>,
+    track: i64,
+}
+
+/// What is on the terminal.
+struct Stage {
+    kitty: bool,
+    room: bleep.picture.Room,
+    max_pixels: u64,
+    /// The picture has to be sent again.
+    stale: bool,
+    /// Pictures sent, for ids and file names.
+    sent: u32,
+    /// Start of the names of the files that carry pictures to the terminal.
+    files: str,
+    /// The terminal has shown that it can read them.
+    by_file: bool,
+}
+
+/// Runs until the user quits or the terminal goes away.
+pub fn play(media: Media, mut h: terminal.Host)
+    needs { terminal.HostSys, std.os.Libc, std.os.ExitCleanup, std.sys.Env, std.sys.Fs, bleep.av.AvSys, bleep.sound.AudioSys, std.tasks.Tasks }
+{
+    let sound = std.sync.Channel.unbounded<bleep.audio.Play>()
+    let notes = std.sync.Channel.unbounded<bleep.audio.Note>()
+    let video = std.sync.Channel.unbounded<bleep.video.Order>()
+    let items = std.sync.Channel.new<bleep.video.Item>(4)
+    let now_ms = std.sync.Atomic.new<i64>(0)
+    let size = h.size()
+    let u = terminal.Screen.from_caps(terminal.caps_from_env(), .Dark, size.ws_col, size.ws_row)
+    let stage = Stage { kitty: false, room: bleep.picture.Room { cols: 1, rows: 1, cell_w: 1, cell_h: 2 }, max_pixels: 1, stale: true, sent: 0, files: std.path.join(std.sys.Env.var_non_empty("TMPDIR") ?? "/tmp", "bleep-${h.now()}-${bleep.kitty.FILE_MARK}"), by_file: false }
+    let _ = measure(mut stage, u, size, media.mode)
+    let room = stage.room
+    let max_pixels = stage.max_pixels
+    let moving = media.video >= 0 && media.mode != .Still
+    let track = subtitle_stream(media, media.track)
+    scope {
+        let ears = fork {
+            if media.audio >= 0 {
+                provide { std.mem.Arena } { bleep.audio.run(bleep.audio.Job { path: media.path.clone(), stream: media.audio }, sound, notes) }
+            }
+            std.sync.Channel.close(notes)
+        }
+        let eyes = fork {
+            if moving {
+                let job = bleep.video.Job { path: media.path.clone(), stream: media.video, subtitles: track, room, max_pixels, loops: media.mode == .Animation }
+                provide { std.mem.Arena } { bleep.video.run(job, video, items, now_ms) }
+            }
+            std.sync.Channel.close(items)
+        }
+        run(media, mut h, mut u, mut stage, sound, notes, video, items, now_ms)
+        std.sync.Channel.close(sound)
+        std.sync.Channel.close(video)
+        std.sync.Channel.close(items)
+        std.tasks.Task.join_ok(move ears)
+        std.tasks.Task.join_ok(move eyes)
+    }
+    std.sync.Channel.release(move sound)
+    std.sync.Channel.release(move notes)
+    std.sync.Channel.release(move video)
+    std.sync.Channel.release(move items)
+    leave(mut h, stage)
+}
+
+priv fn run(
+    media: Media, mut h: terminal.Host, mut u: terminal.Screen, mut stage: Stage,
+    sound: std.sync.Channel<bleep.audio.Play>, notes: std.sync.Channel<bleep.audio.Note>,
+    video: std.sync.Channel<bleep.video.Order>, items: std.sync.Channel<bleep.video.Item>, now_ms: std.sync.Atomic<i64>,
+) needs { terminal.HostSys, std.os.Libc, std.os.ExitCleanup, std.sys.Fs, bleep.av.AvSys, bleep.sound.AudioSys } {
+    let s = Session {
+        speed: 3, volume: 100, muted: false, paused: false, ended: false, help: false, g_before: false,
+        clock: bleep.clock.Clock.new(NS_PER_MS), heard: bleep.clock.Heard {},
+        by_ear: false, has_sound: media.audio >= 0, has_video: media.video >= 0 && media.mode != .Still,
+        sound_gen: 0, sound_end: .None, video_gen: 0, video_done: false, fresh: true,
+        next: .None, now: .None, view: bleep.still.View {}, cues: [], track: media.track,
+    }
+    let from_file = load_track(media, s.track)
+    if from_file is .Some(cues) { s.cues = cues }
+    start_sound(mut s, 0, sound)
+    // Terminals with Kitty graphics that are not known by name answer this.
+    let ask = std.bytes.Bytes.new()
+    terminal.write_caps_probe_extended(mut ask, terminal.ExtendedProbeOptions { explicit_width: false })
+    let sample = "${stage.files}-test"
+    if save(sample, std.bytes.of_str("rgb").view_of()) { bleep.kitty.push_question(mut ask, FILE_QUESTION, sample) }
+    if !h.write(ask.view_of()) { return }
+
+    let buf: Vec<u8> = Vec.filled<u8>(4096, 0)
+    let rev: u64 = 0
+    let drawn_ms: i64 = -1
+    let drawn_cues: Vec<u64> = []
+    let dirty = true
+    loop {
+        let t = h.now()
+        hear(mut s, notes, t)
+        look(mut s, items, now_ms)
+        if !s.by_ear && s.clock.held && !s.paused && !(s.has_video && s.fresh) {
+            s.clock.start(s.clock.base_ms, t, SPEEDS[s.speed])
+        }
+        let pos = position(mut s, t)
+        now_ms.store(pos, .Relaxed)
+        while s.next is .Some(shot) && (s.fresh || shot.ms <= pos) {
+            s.now = std.mem.replace(mut s.next, .None)
+            s.fresh = false
+            stage.stale = true
+            look(mut s, items, now_ms)
+        }
+        let over = (!s.has_sound || (s.by_ear == false && s.sound_end is .Some(_))) && (!s.has_video || (s.video_done && s.next is .None))
+        if over && media.mode != .Still && !s.ended && !s.clock.held {
+            s.ended = true
+            // The last picture's own length is not waited for, so round up to the end.
+            if media.duration_ms is .Some(d) && d - pos < 1000 { pos = d }
+            s.clock.hold(pos)
+            set_paused(mut s, true, t)
+            dirty = true
+        }
+
+        let on = bleep.subs.active(s.cues.view_of(), pos)
+        if on != drawn_cues || (pos / 250 != drawn_ms && !s.ended) || (stage.stale && !stage.kitty) { dirty = true }
+        if dirty {
+            rev += 1
+            drawn_ms = pos / 250
+            terminal.clear(mut u.grid)
+            if !stage.kitty { paint_picture(mut u.grid, stage, s, media); stage.stale = false }
+            bleep.ui.paint(mut u.grid, scene(media, s, pos, on))
+            drawn_cues = on
+            dirty = false
+        }
+        let n = u.present(rev)
+        // Clearing the screen takes pictures with it.
+        if n > 0 && std.bytes.find(u.out.view_of(), 0, u.out.len(), std.bytes.of_str("\u{1b}[2J").view_of()) < u.out.len() { stage.stale = true }
+        if !h.show(mut u, n) { return }
+        if stage.kitty && stage.stale {
+            stage.stale = false
+            if !send_picture(mut h, mut stage, s, media) { return }
+        }
+
+        let got = h.read(u.wait_deadline(wake(s, pos, t)), mut buf.slice_mut(0, 4096))
+        if got < 0 { return }
+        if got == 0 { continue }
+        u.keys_from_host(h)
+        loop {
+            let ev = u.read_event(buf.view_of()[0..got.to_u64()])
+            if ev is .None { break }
+            if learn(mut u, ev) { stage.by_file = true }
+            let act = bleep.keys.act(ev, media.mode, mut s.g_before)
+            if act == .Quit { return }
+            if act == .None { continue }
+            dirty = true
+            apply(mut s, mut stage, media, act, h.now(), sound, video, now_ms)
+        }
+        if measure(mut stage, u, h.size(), media.mode) {
+            dirty = true
+            stage.stale = true
+            let _ = video.send(.Resize { room: stage.room, max_pixels: stage.max_pixels })
+            if s.paused && s.has_video { seek_video(mut s, position(mut s, h.now()), video, now_ms) }
+        }
+    }
+}
+
+/// Id of the question whether the terminal reads picture files.
+const FILE_QUESTION: u32 = 0x62_6C_10
+
+/// The screen acts on most of what the terminal says about itself, but not on answers about
+/// graphics. True when the terminal has read our file.
+fn learn(mut u: terminal.Screen, ev: terminal.Event) -> bool {
+    let _ = u.caps.apply_decoded(u.keys, ev, u.rx.view_of())
+    let .Unknown { span } = ev else { return false }
+    let from = span.off.to_u64()
+    let .Some(answer) = terminal.parse_kitty_apc_reply(u.rx.view_of()[from..from + span.len.to_u64()]) else { return false }
+    answer.image_id == FILE_QUESTION && answer.status == .Ok
+}
+
+/// Follows the sound worker: when its clock starts, and when it runs out.
+priv fn hear(mut s: Session, notes: std.sync.Channel<bleep.audio.Note>, t: u64) needs { bleep.sound.AudioSys } {
+    if !s.has_sound { return }
+    loop {
+        match notes.try_recv() {
+            .Ok(.Started { gen, ms, at }) => if gen == s.sound_gen { s.clock.start(ms, at, SPEEDS[s.speed]) }
+            .Ok(.Ended { gen, at }) => if gen == s.sound_gen { s.sound_end = .Some(at) }
+            .Err(.Empty) => break
+            .Err(.Closed) => {
+                s.has_sound = false
+                by_clock(mut s, t)
+                return
+            }
+        }
+    }
+    if s.by_ear && !s.clock.held && s.sound_end is .Some(end) && bleep.sound.AudioSys.played() >= end { by_clock(mut s, t) }
+}
+
+/// The sound is over but the picture may go on: the system clock takes the time from here.
+priv fn by_clock(mut s: Session, t: u64) needs { bleep.sound.AudioSys } {
+    if !s.by_ear { return }
+    let ms = position(mut s, t)
+    s.by_ear = false
+    s.clock = bleep.clock.Clock.new(NS_PER_MS)
+    s.clock.hold(ms)
+}
+
+/// Takes what the picture worker has made, up to the next picture to show.
+priv fn look(mut s: Session, items: std.sync.Channel<bleep.video.Item>, now_ms: std.sync.Atomic<i64>) {
+    while s.has_video && s.next is .None {
+        let item = items.try_recv()
+        match move item {
+            .Ok(.Shot { gen, ms, w, h, picture }) => if gen == s.video_gen { s.next = .Some(Shot { ms, w, h, picture }) }
+            .Ok(.Words { cue }) => bleep.subs.add(mut s.cues, cue)
+            .Ok(.Ended { gen }) => if gen == s.video_gen { s.video_done = true; s.fresh = false }
+            .Err(.Empty) => return
+            .Err(.Closed) => { s.has_video = false; return }
+        }
+    }
+}
+
+/// The place in the file that is seen and heard at `t`.
+priv fn position(mut s: Session, t: u64) -> i64 needs { bleep.sound.AudioSys } {
+    if !s.by_ear { return s.clock.position(t) }
+    let taken = s.heard.at(bleep.sound.AudioSys.played(), t, SOUND_TICKS_PER_MS, s.paused || s.clock.held)
+    s.clock.position(taken - std.num.min(taken, bleep.sound.AudioSys.latency().to_u64()))
+}
+
+/// When to look again if no key comes. 0 is never.
+priv fn wake(s: Session, pos: i64, t: u64) -> u64 {
+    let waiting = (s.has_video && s.fresh) || (s.clock.held && !s.paused)
+    let ms: i64 = if waiting { 4 }
+        else if s.paused { return 0 }
+        else if s.next is .Some(shot) { (shot.ms - pos) * 100 / SPEEDS[s.speed].to_i64() }
+        else if s.has_video && !s.video_done { 4 }
+        else if s.sound_end is .Some(_) { 20 }
+        else { 100 }
+    t + std.num.clamp(ms, 1, 100).to_u64() * NS_PER_MS
+}
+
+priv fn set_paused(mut s: Session, on: bool, t: u64) needs { bleep.sound.AudioSys } {
+    if s.paused == on { return }
+    // The sound card's counter stops by itself; the system clock has to be held.
+    if on && !s.by_ear { let ms = position(mut s, t); s.clock.hold(ms) }
+    s.paused = on
+    if s.has_sound { bleep.sound.AudioSys.pause(if on { 1 } else { 0 }) }
+}
+
+priv fn start_sound(mut s: Session, ms: i64, sound: std.sync.Channel<bleep.audio.Play>) {
+    if s.has_sound {
+        s.by_ear = true
+        s.sound_end = .None
+        s.sound_gen += 1
+        s.clock = bleep.clock.Clock.new(SOUND_TICKS_PER_MS)
+        let _ = sound.send(bleep.audio.Play { ms, speed: SPEEDS[s.speed], gen: s.sound_gen })
+    }
+    s.clock.hold(ms)
+}
+
+priv fn seek_video(mut s: Session, ms: i64, video: std.sync.Channel<bleep.video.Order>, now_ms: std.sync.Atomic<i64>) {
+    if !s.has_video { return }
+    now_ms.store(ms, .Relaxed)
+    s.video_gen += 1
+    s.video_done = false
+    s.next = .None
+    s.fresh = true
+    let _ = video.send(.Seek { ms, gen: s.video_gen })
+}
+
+priv fn seek(mut s: Session, media: Media, ms: i64, t: u64, sound: std.sync.Channel<bleep.audio.Play>, video: std.sync.Channel<bleep.video.Order>, now_ms: std.sync.Atomic<i64>)
+    needs { bleep.sound.AudioSys }
+{
+    let to = std.num.clamp(ms, 0, media.duration_ms ?? std.i64.MAX)
+    seek_video(mut s, to, video, now_ms)
+    start_sound(mut s, to, sound)
+    // It stopped by itself at the end, so it goes on by itself too.
+    if s.ended {
+        s.ended = false
+        set_paused(mut s, false, t)
+    }
+}
+
+priv fn apply(
+    mut s: Session, mut stage: Stage, media: Media, act: bleep.keys.Act, t: u64,
+    sound: std.sync.Channel<bleep.audio.Play>, video: std.sync.Channel<bleep.video.Order>, now_ms: std.sync.Atomic<i64>,
+) needs { bleep.sound.AudioSys, bleep.av.AvSys } {
+    match act {
+        .None | .Quit => {}
+        .Help => s.help = !s.help
+        .Pause => if s.ended { seek(mut s, media, 0, t, sound, video, now_ms) } else { set_paused(mut s, !s.paused, t) }
+        .Mute => { s.muted = !s.muted; set_gain(s) }
+        .Volume { by } => {
+            s.volume = std.num.clamp(s.volume.to_i32() + by * 5, 0, 100).to_u32()
+            s.muted = false
+            set_gain(s)
+        }
+        .SeekBy { ms } => { let at = position(mut s, t); seek(mut s, media, at + ms, t, sound, video, now_ms) }
+        .SeekTo { tenths } => {
+            if tenths == 0 { seek(mut s, media, 0, t, sound, video, now_ms) }
+            else if media.duration_ms is .Some(d) { seek(mut s, media, d * tenths / 10, t, sound, video, now_ms) }
+        }
+        .Speed { by } => set_speed(mut s, std.num.clamp(s.speed.to_i64() + by.to_i64(), 0, 7).to_u64(), t, sound)
+        .SpeedReset => set_speed(mut s, 3, t, sound)
+        .NextSubtitles => {
+            s.track = if s.track + 1 >= media.tracks.len().to_i64() { -1 } else { s.track + 1 }
+            s.cues = load_track(media, s.track) ?? []
+            let stream = subtitle_stream(media, s.track)
+            let _ = video.send(.Subtitles { stream })
+            // Lines already read ahead went to the old track, so read this part again.
+            if stream >= 0 && !s.ended { let at = position(mut s, t); seek_video(mut s, at, video, now_ms) }
+        }
+        .Zoom { by } => { s.view = s.view.zoomed(by); stage.stale = true }
+        .ZoomReset => { s.view = bleep.still.View {}; stage.stale = true }
+        .Pan { x, y } => { s.view = s.view.moved(x, y); stage.stale = true }
+    }
+}
+
+priv fn set_speed(mut s: Session, to: u64, t: u64, sound: std.sync.Channel<bleep.audio.Play>) needs { bleep.sound.AudioSys } {
+    if to == s.speed { return }
+    let at = position(mut s, t)
+    s.speed = to
+    if s.ended { return }
+    start_sound(mut s, at, sound)
+}
+
+/// Loudness is not heard linearly; the cube is what mpv uses too.
+priv fn set_gain(s: Session) needs { bleep.sound.AudioSys } {
+    let v = if s.muted { 0.0f32 } else { s.volume.to_f32() / 100.0 }
+    bleep.sound.AudioSys.gain(v * v * v)
+}
+
+/// Embedded track to read, -1 when the track is a file or there is none.
+priv fn subtitle_stream(media: Media, track: i64) -> i32 { if track < 0 { -1 } else { media.tracks[track.to_u64()].stream } }
+
+/// The lines of a track that is a file of its own.
+priv fn load_track(media: Media, track: i64) -> Option<Vec<bleep.subs.Cue>> needs { bleep.av.AvSys } {
+    if track < 0 || media.tracks[track.to_u64()].stream >= 0 { return .None }
+    provide { std.mem.Arena } { .Some(bleep.subs.load(media.tracks[track.to_u64()].path)) }
+}
+
+priv fn scene(media: Media, s: Session, pos: i64, on: [u64]) -> bleep.ui.Scene {
+    let lines: Vec<Vec<bleep.subs.Span>> = []
+    for i in on { for l in s.cues[i].lines { lines.push(l.clone()) } }
+    bleep.ui.Scene {
+        mode: media.mode, title: media.title.clone(), artist: media.artist.clone(), album: media.album.clone(),
+        position_ms: pos, duration_ms: media.duration_ms, paused: s.paused, speed: SPEEDS[s.speed],
+        volume: s.volume, muted: s.muted, zoom: s.view.zoom, help: s.help, lines,
+        subtitles: if s.track < 0 { "" } else { media.tracks[s.track.to_u64()].name.clone() },
+    }
+}
+
+/// Works out the picture area and how pictures are shown. True when that changed.
+priv fn measure(mut stage: Stage, u: terminal.Screen, size: terminal.Winsize, mode: bleep.keys.Mode) -> bool {
+    let cols = std.num.max(u.cols.to_u32(), 1)
+    let rows = std.num.max(u.rows.to_u32(), 1)
+    let kitty = u.caps.resolve_image_protocol() is .Kitty
+    // Terminals that do not tell the size of a cell get a usual one.
+    let known = size.ws_xpixel > 0 && size.ws_ypixel > 0 && size.ws_col > 0 && size.ws_row > 0
+    let room = bleep.picture.Room {
+        cols,
+        rows: rows - std.num.min(bleep.ui.footer(mode), rows - 1),
+        cell_w: if !kitty { 1 } else if known { std.num.max(size.ws_xpixel / size.ws_col, 1).to_u32() } else { 10 },
+        cell_h: if !kitty { 2 } else if known { std.num.max(size.ws_ypixel / size.ws_row, 1).to_u32() } else { 20 },
+    }
+    let max = if !kitty { std.u64.MAX } else if stage.by_file { LOCAL_PIXELS } else if u.caps.remote { REMOTE_PIXELS } else { DIRECT_PIXELS }
+    if room == stage.room && kitty == stage.kitty && max == stage.max_pixels { return false }
+    stage.room = room
+    stage.kitty = kitty
+    stage.max_pixels = max
+    true
+}
+
+/// The picture to show now, scaled, and where it goes.
+priv fn compose(stage: Stage, s: Session, media: Media) -> Option<(bleep.picture.Picture, bleep.picture.Fit)> {
+    if media.still is .Some(img) {
+        let part = s.view.part(img.w, img.h, stage.room)
+        // A still is sent once, so it can have every pixel the screen has.
+        let max = if stage.max_pixels == REMOTE_PIXELS { REMOTE_PIXELS * 4 } else { std.u64.MAX }
+        let to = bleep.picture.fit(part.w, part.h, stage.room, max)
+        let out = image.resample_region(img, part, to.w, to.h, .Hamming) catch { _ => { return .None } }
+        return .Some((bleep.picture.Picture { w: out.w, h: out.h, bpp: 4, pixels: out.pixels }, to))
+    }
+    let .Some(shot) = s.now else { return .None }
+    let to = bleep.picture.fit(shot.w, shot.h, stage.room, stage.max_pixels)
+    .Some((shot.picture.clone(), to))
+}
+
+priv fn paint_picture(mut g: terminal.Grid, stage: Stage, s: Session, media: Media) {
+    let .Some((p, to)) = compose(stage, s, media) else { return }
+    // Made for another window size; the right one is on its way.
+    if p.w != to.w || p.h != to.h { return }
+    bleep.picture.paint_blocks(mut g, p, to.col.to_u64(), to.row.to_u64())
+}
+
+/// Files in turn, so the terminal is never reading the one being written.
+const FILES: u32 = 8
+
+priv fn send_picture(mut h: terminal.Host, mut stage: Stage, s: Session, media: Media) -> bool
+    needs { terminal.HostSys, std.os.Libc, std.os.ExitCleanup, std.sys.Fs }
+{
+    let .Some((p, to)) = compose(stage, s, media) else { return true }
+    let out = std.bytes.Bytes.new()
+    let id = IMAGE_IDS + stage.sent % 2
+    let path = if stage.by_file { "${stage.files}-${stage.sent % FILES}" } else { "" }
+    if path != "" && save(path, p.pixels.view_of()) {
+        bleep.kitty.push_file(mut out, id, p, to, 0, 0, path)
+    } else {
+        bleep.kitty.push_picture(mut out, id, p, to, 0, 0)
+    }
+    if stage.sent > 0 { bleep.kitty.push_delete(mut out, IMAGE_IDS + (stage.sent + 1) % 2) }
+    stage.sent += 1
+    h.write(out.view_of())
+}
+
+/// Writes a new file that only this user can read. It is never opened through a link someone
+/// else put there.
+priv fn save(path: str, bytes: [u8]) -> bool needs { std.sys.Fs } {
+    std.sys.Fs.remove(path) catch { _ => {} }
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .CreateNew, 0o600) catch { _ => { return false } }
+    let ok = true
+    std.sys.Fs.write_all(fd, bytes) catch { _ => { ok = false } }
+    std.sys.Fs.close_quiet(move fd)
+    ok
+}
+
+/// Takes the pictures off the terminal and removes files it has not read.
+priv fn leave(mut h: terminal.Host, stage: Stage) needs { terminal.HostSys, std.os.Libc, std.os.ExitCleanup, std.sys.Fs } {
+    std.sys.Fs.remove("${stage.files}-test") catch { _ => {} }
+    if stage.sent == 0 { return }
+    let out = std.bytes.Bytes.new()
+    for i in 0u32..2 { bleep.kitty.push_delete(mut out, IMAGE_IDS + i) }
+    let _ = h.write(out.view_of())
+    for i in 0..FILES { std.sys.Fs.remove("${stage.files}-$i") catch { _ => {} } }
+}

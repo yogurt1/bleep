@@ -1,0 +1,56 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+/// The Kitty graphics protocol: putting pictures on the terminal and taking them off.
+namespace bleep.kitty
+
+/// Below text and below cells that have a background, so subtitles and help stay readable.
+const Z: i32 = -1_073_741_825
+/// Base64 bytes in one escape. The protocol allows no more.
+const CHUNK: u64 = 4096
+/// Kitty and Ghostty only read temporary files with this in their name, and delete them after.
+pub const FILE_MARK: str = "tty-graphics-protocol"
+
+/// Shows `p` as image `id` over the cells of `at`, whose room starts at `col`, `row`.
+/// The pixels travel in the escape itself, which also works over SSH.
+pub fn push_picture(mut out: std.bytes.Bytes, id: u32, p: bleep.picture.Picture, at: bleep.picture.Fit, col: u32, row: u32) {
+    let b64 = std.enc.base64_str(p.pixels.view_of(), .Standard)
+    open(mut out, id, p, at, col, row, "d")
+    let total = b64.len()
+    let from: u64 = 0
+    while true {
+        let to = std.num.min(from + CHUNK, total)
+        out.push_str(if to < total { ",m=1;" } else { ",m=0;" })
+        out.push_str(b64[from..to])
+        out.push_str("\u{1b}\\")
+        if to == total { break }
+        out.push_str("\u{1b}_Gq=2")
+        from = to
+    }
+    out.push_str("\u{1b}8")
+}
+
+/// Same, with the pixels already in the file at `path`. Much less for the terminal to parse.
+pub fn push_file(mut out: std.bytes.Bytes, id: u32, p: bleep.picture.Picture, at: bleep.picture.Fit, col: u32, row: u32, path: str) {
+    open(mut out, id, p, at, col, row, "t")
+    out.push_str(";")
+    out.push_str(std.enc.base64_str(std.bytes.of_str(path).view_of(), .Standard))
+    out.push_str("\u{1b}\\\u{1b}8")
+}
+
+/// Asks whether the terminal can read the file at `path`, which holds one RGB pixel. It answers
+/// with `id`, and shows nothing.
+pub fn push_question(mut out: std.bytes.Bytes, id: u32, path: str) {
+    out.push_str("\u{1b}_Ga=q,i=$id,t=t,f=24,s=1,v=1;")
+    out.push_str(std.enc.base64_str(std.bytes.of_str(path).view_of(), .Standard))
+    out.push_str("\u{1b}\\")
+}
+
+/// Saves the cursor, moves to the picture's corner and starts the first escape.
+priv fn open(mut out: std.bytes.Bytes, id: u32, p: bleep.picture.Picture, at: bleep.picture.Fit, col: u32, row: u32, medium: str) {
+    out.push_str("\u{1b}7\u{1b}[${row + at.row + 1};${col + at.col + 1}H")
+    out.push_str("\u{1b}_Ga=T,q=2,C=1,i=$id,p=1,z=$Z,t=$medium,f=${p.bpp * 8},s=${p.w},v=${p.h},c=${at.cols},r=${at.rows}")
+}
+
+/// Takes image `id` off the screen and frees it.
+pub fn push_delete(mut out: std.bytes.Bytes, id: u32) {
+    out.push_str("\u{1b}_Ga=d,d=I,q=2,i=$id\u{1b}\\")
+}

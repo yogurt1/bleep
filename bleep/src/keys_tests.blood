@@ -1,0 +1,46 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+namespace bleep.keys
+
+fn press(c: u32, mode: Mode) -> Act {
+    let g = false
+    act(terminal.Event.Key { code: c, mods: 0, kind: terminal.KEY_PRESS }, mode, mut g)
+}
+
+test "hjkl seek and change volume, or move a picture" {
+    assert press('h', .Video) == .SeekBy { ms: -5000 }
+    assert press('l', .Audio) == .SeekBy { ms: 5000 }
+    assert press('k', .Audio) == .Volume { by: 1 }
+    assert press('j', .Still) == .Pan { x: 0, y: 1 }
+    assert press('h', .Still) == .Pan { x: -1, y: 0 }
+    assert press('L', .Video) == .SeekBy { ms: 60_000 }
+}
+
+test "the same keys work in the Russian layout" {
+    assert press('р', .Video) == press('h', .Video)
+    assert press('о', .Video) == press('j', .Video)
+    assert press('л', .Video) == press('k', .Video)
+    assert press('д', .Video) == press('l', .Video)
+    assert press('Д', .Video) == press('L', .Video)
+    assert press('й', .Still) == .Quit
+    assert press('х', .Audio) == .Speed { by: -1 }
+    assert press('ъ', .Audio) == .Speed { by: 1 }
+    assert press('ь', .Audio) == .Mute
+}
+
+test "gg goes to the start, one g does nothing" {
+    let g = false
+    let ev = terminal.Event.Key { code: 'g', mods: 0, kind: terminal.KEY_PRESS }
+    assert act(ev, .Audio, mut g) == .None && g
+    assert act(ev, .Audio, mut g) == .SeekTo { tenths: 0 } && !g
+    assert press('G', .Audio) == .SeekTo { tenths: 10 }
+    assert press('7', .Audio) == .SeekTo { tenths: 7 }
+}
+
+test "releases are ignored and Ctrl-C quits" {
+    let g = false
+    let up = terminal.Event.Key { code: 'q', mods: 0, kind: terminal.KEY_RELEASE }
+    assert act(up, .Video, mut g) == .None
+    let c = terminal.Event.Key { code: 'c', mods: terminal.MOD_CTRL, kind: terminal.KEY_PRESS }
+    assert act(c, .Video, mut g) == .Quit
+    assert press('s', .Audio) == .None && press('s', .Video) == .NextSubtitles
+}

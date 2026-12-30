@@ -1,0 +1,21 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+namespace bleep.still
+
+const ROOM: bleep.picture.Room = bleep.picture.Room { cols: 100, rows: 50, cell_w: 10, cell_h: 20 }
+
+test "a view shows everything first, then zooms towards the middle" {
+    let v = View {}
+    assert v.part(400, 200, ROOM) == image.Rect { x: 0, y: 0, w: 400, h: 200 }
+    let two = v.zoomed(3)
+    assert two.zoom == 200
+    // Twice as large it fills the height too, so only the width is cut.
+    assert two.part(400, 200, ROOM) == image.Rect { x: 100, y: 0, w: 200, h: 200 }
+}
+
+test "moving stops at the edges" {
+    let v = View {}.zoomed(3)
+    for _ in 0..20 { v = v.moved(1, 0) }
+    assert v.part(400, 200, ROOM) == image.Rect { x: 200, y: 0, w: 200, h: 200 }
+    assert v.zoomed(-9) == View {}
+    assert View {}.moved(1, 1) == View {}
+}

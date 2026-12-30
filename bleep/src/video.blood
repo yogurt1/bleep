@@ -1,0 +1,161 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+/// The picture worker: opens the file on its own, decodes, scales to the terminal and hands
+/// pictures over in order. Runs in a `fork` until `orders` closes.
+namespace bleep.video
+
+pub enum Order {
+    /// Start again at `ms`. Pictures made before this carry an older `gen`.
+    Seek { ms: i64, gen: u32 },
+    /// The terminal changed size.
+    Resize { room: bleep.picture.Room, max_pixels: u64 },
+    /// Which embedded subtitles to read, -1 for none.
+    Subtitles { stream: i32 },
+}
+
+pub enum Item {
+    /// `w` and `h` are the picture's own size, upright, before scaling.
+    Shot { gen: u32, ms: i64, w: u32, h: u32, picture: bleep.picture.Picture },
+    Words { cue: bleep.subs.Cue },
+    Ended { gen: u32 },
+}
+
+pub struct Job {
+    path: str,
+    stream: i32,
+    subtitles: i32,
+    room: bleep.picture.Room,
+    max_pixels: u64,
+    /// Animations start over instead of ending.
+    loops: bool,
+}
+
+/// Pictures this far behind the clock are dropped, but at least one per `SHOW_MS` gets through.
+const LATE_MS: i64 = 80
+const SHOW_MS: i64 = 400
+
+/// Where one run of the worker stands.
+struct State {
+    room: bleep.picture.Room,
+    max_pixels: u64,
+    subtitles: i32,
+    gen: u32,
+    /// Pictures that end before this are decoded but not shown.
+    target: i64,
+    /// Added to timestamps when an animation goes round again.
+    lap: i64,
+    /// End of the last decoded picture.
+    end: i64,
+    sent: i64,
+    ended: bool,
+}
+
+/// `now_ms` is the playback position, `i64.MIN` while it is unknown.
+pub fn run(job: Job, orders: std.sync.Channel<Order>, items: std.sync.Channel<Item>, now_ms: std.sync.Atomic<i64>)
+    needs { bleep.av.AvSys, std.mem.Arena }
+{
+    let f = bleep.av.open(job.path) ?? { return }
+    defer bleep.av.AvSys.close(f)
+    let .Some(d) = bleep.av.AvSys.decoder(f, job.stream) else { return }
+    defer bleep.av.AvSys.decoder_free(d)
+    let .Some(p) = bleep.av.AvSys.packet_alloc() else { return }
+    defer bleep.av.AvSys.packet_free(p)
+    let .Some(fr) = bleep.av.AvSys.frame_alloc() else { return }
+    defer bleep.av.AvSys.frame_free(fr)
+    let .Some(scaler) = bleep.av.AvSys.scaler() else { return }
+    defer bleep.av.AvSys.scaler_free(scaler)
+    let words: Option<bleep.av.Decoder> = if job.subtitles >= 0 { bleep.av.AvSys.decoder(f, job.subtitles) } else { .None }
+    defer { if words is .Some(w) { bleep.av.AvSys.decoder_free(w) } }
+    bleep.av.AvSys.keep(f, job.stream, job.subtitles)
+
+    let st = State { room: job.room, max_pixels: job.max_pixels, subtitles: job.subtitles, gen: 0, target: 0, lap: 0, end: 0, sent: std.i64.MIN, ended: false }
+    while true {
+        let seek: Option<i64> = .None
+        loop {
+            // With nothing left to decode, wait here for the next order.
+            let order = if st.ended && seek is .None {
+                orders.recv() catch { _ => { return } }
+            } else {
+                match orders.try_recv() {
+                    .Ok(o) => o
+                    .Err(.Empty) => break
+                    .Err(.Closed) => return
+                }
+            }
+            match move order {
+                .Seek { ms, gen } => { seek = .Some(ms); st.gen = gen; st.ended = false }
+                .Resize { room, max_pixels } => { st.room = room; st.max_pixels = max_pixels }
+                .Subtitles { stream } => {
+                    if words is .Some(w) { bleep.av.AvSys.decoder_free(w) }
+                    words = if stream >= 0 { bleep.av.AvSys.decoder(f, stream) } else { .None }
+                    st.subtitles = stream
+                    bleep.av.AvSys.keep(f, job.stream, stream)
+                }
+            }
+        }
+        if seek is .Some(ms) {
+            let _ = bleep.av.AvSys.seek(f, ms)
+            bleep.av.AvSys.decoder_flush(d)
+            st.target = ms
+            st.lap = 0
+            st.end = 0
+            st.sent = std.i64.MIN
+        }
+
+        let eof = bleep.av.AvSys.read_packet(f, p) < 0
+        let from = if eof { st.ended = true; -1 } else { bleep.av.AvSys.packet_stream(p) }
+        if eof || from == job.stream {
+            // At the end an empty packet makes the decoder give up the pictures it still holds.
+            let sent = bleep.av.AvSys.send_packet(d, if eof { .None } else { .Some(p) })
+            while sent >= 0 && bleep.av.AvSys.receive_frame(d, fr) >= 0 {
+                let raw = bleep.av.AvSys.frame_ms(f, job.stream, fr)
+                let ms = if raw < 0 { st.end } else { raw + st.lap }
+                st.end = ms + std.num.max(bleep.av.AvSys.frame_len_ms(f, job.stream, fr), 1)
+                if st.end <= st.target { continue }
+                let late = now_ms.load(.Relaxed) > ms + LATE_MS && st.sent != std.i64.MIN && ms < st.sent + SHOW_MS
+                if late { continue }
+                let .Some(shot) = render(scaler, fr, st, ms) else { continue }
+                st.sent = ms
+                if items.send(move shot) is .Err(_) { return }
+            }
+        } else if from == st.subtitles && words is .Some(w) {
+            if bleep.subs.read(f, w, p) is .Some(c) { let _ = items.send(.Words { cue: c }) }
+        }
+        bleep.av.AvSys.packet_unref(p)
+
+        if eof && job.loops && st.end > st.lap {
+            let _ = bleep.av.AvSys.seek(f, 0)
+            bleep.av.AvSys.decoder_flush(d)
+            st.lap = st.end
+            st.ended = false
+        } else if eof && st.sent == std.i64.MIN && st.end > 0 && st.end <= st.target {
+            // Asked for a place after the last picture: show the last one.
+            st.target = st.end - 1
+            let _ = bleep.av.AvSys.seek(f, st.target)
+            bleep.av.AvSys.decoder_flush(d)
+            st.ended = false
+        } else if eof {
+            if items.send(.Ended { gen: st.gen }) is .Err(_) { return }
+        }
+    }
+}
+
+/// Scales the decoded frame for the terminal and turns it upright.
+priv fn render(scaler: bleep.av.Scaler, fr: bleep.av.Frame, st: State, ms: i64) -> Option<Item>
+    needs { bleep.av.AvSys }
+{
+    let size = bleep.av.AvSys.frame_size(fr)
+    let turns = bleep.av.AvSys.frame_turns(fr)
+    let across = turns % 2 == 1
+    let raw_w = (size >> 32).to_u32()
+    let raw_h = (size & 0xFFFF_FFFF).to_u32()
+    let w = if across { raw_h } else { raw_w }
+    let h = if across { raw_w } else { raw_h }
+    let to = bleep.picture.fit(w, h, st.room, st.max_pixels)
+    let sw = if across { to.h } else { to.w }
+    let sh = if across { to.w } else { to.h }
+    let len = sw.to_u64() * sh.to_u64() * 3
+    let pixels: Vec<u8> = Vec.filled<u8>(len, 0)
+    if bleep.av.AvSys.scale(scaler, fr, sw, sh, 3, mut pixels.slice_mut(0, len)) != 0 { return .None }
+    let picture = bleep.picture.turned(bleep.picture.Picture { w: sw, h: sh, bpp: 3, pixels }, turns)
+    .Some(.Shot { gen: st.gen, ms, w, h, picture })
+}

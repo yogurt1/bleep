@@ -1,0 +1,116 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+/// What each key does.
+namespace bleep.keys
+
+@derive(Copy, std.Eq, std.Show)
+pub enum Mode { Still, Animation, Audio, Video }
+
+@derive(Copy, std.Eq, std.Show)
+pub enum Act {
+    None, Quit, Pause, Mute, Help, NextSubtitles, SpeedReset, ZoomReset,
+    SeekBy { ms: i64 },
+    /// Tenths of the length, 10 for the very end.
+    SeekTo { tenths: i64 },
+    Volume { by: i32 },
+    Speed { by: i32 },
+    Zoom { by: i32 },
+    /// Steps right and down.
+    Pan { x: i32, y: i32 },
+}
+
+/// `g_before` says the last key was a lone `g`.
+pub fn act(ev: terminal.Event, mode: Mode, mut g_before: bool) -> Act {
+    let .Key { code, mods, kind, us_key, .. } = ev else { return .None }
+    if kind == terminal.KEY_RELEASE { return .None }
+    let key = latin(code, us_key)
+    if mods & terminal.MOD_CTRL != 0 { return if key == 'c' { .Quit } else { .None } }
+    let second_g = g_before
+    g_before = false
+    let picture = mode == .Still
+    let plays = mode == .Audio || mode == .Video
+    if key == terminal.KEY_LEFT { return sideways(picture, plays, -1) }
+    if key == terminal.KEY_RIGHT { return sideways(picture, plays, 1) }
+    if key == terminal.KEY_UP { return upward(picture, plays, 1) }
+    if key == terminal.KEY_DOWN { return upward(picture, plays, -1) }
+    let c = std.text.from_scalar(key)
+    match c {
+        "q" => .Quit
+        "?" => .Help
+        "h" => sideways(picture, plays, -1)
+        "l" => sideways(picture, plays, 1)
+        "k" => upward(picture, plays, 1)
+        "j" => upward(picture, plays, -1)
+        "+" => if picture { .Zoom { by: 1 } } else { .None }
+        "-" => if picture { .Zoom { by: -1 } } else { .None }
+        "=" => if picture { .ZoomReset } else { .SpeedReset }
+        "0" | "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" => {
+            if plays { .SeekTo { tenths: key.to_i64() - 48 } } else { .None }
+        }
+        " " => if picture { .None } else { .Pause }
+        "[" => if picture { .None } else { .Speed { by: -1 } }
+        "]" => if picture { .None } else { .Speed { by: 1 } }
+        _ => if plays { playing(c, mode, second_g, mut g_before) } else { .None }
+    }
+}
+
+priv fn playing(c: str, mode: Mode, second_g: bool, mut g_before: bool) -> Act {
+    match c {
+        "H" => .SeekBy { ms: -60_000 }
+        "L" => .SeekBy { ms: 60_000 }
+        "m" => .Mute
+        "s" => if mode == .Video { .NextSubtitles } else { .None }
+        "G" => .SeekTo { tenths: 10 }
+        "g" => {
+            if second_g { return .SeekTo { tenths: 0 } }
+            g_before = true
+            .None
+        }
+        _ => .None
+    }
+}
+
+priv fn sideways(picture: bool, plays: bool, by: i32) -> Act {
+    if picture { .Pan { x: by, y: 0 } } else if plays { .SeekBy { ms: by.to_i64() * 5000 } } else { .None }
+}
+
+priv fn upward(picture: bool, plays: bool, by: i32) -> Act {
+    if picture { .Pan { x: 0, y: -by } } else if plays { .Volume { by } } else { .None }
+}
+
+const RUSSIAN: str = "йцукенгшщзхъфывапролджэячсмитьбюЙЦУКЕНГШЩЗХЪФЫВАПРОЛДЖЭЯЧСМИТЬБЮ"
+const ENGLISH: str = "qwertyuiop[]asdfghjkl;'zxcvbnm,.QWERTYUIOP{}ASDFGHJKL:\"ZXCVBNM<>"
+
+/// The Latin character on the pressed key, so commands work in any keyboard layout. Terminals
+/// that do not report the key's place are covered for Russian.
+priv fn latin(code: u32, us_key: Option<u32>) -> u32 {
+    if code < 128 || (code >= 0xE000 && code < 0xF900) { return code }
+    let at: u64 = 0
+    for c in RUSSIAN.chars() {
+        if c == code { return ENGLISH.byte(at).to_u32() }
+        at += 1
+    }
+    us_key ?? code
+}
+
+pub const HELP: [(str, str); 12] = [
+    ("h l", "back / forward 5 s"),
+    ("H L", "back / forward 60 s"),
+    ("j k", "quieter / louder"),
+    ("m", "mute"),
+    ("space", "pause"),
+    ("[ ]", "slower / faster"),
+    ("=", "normal speed"),
+    ("0-9", "jump to 0-90 %"),
+    ("gg G", "start / end"),
+    ("s", "next subtitles"),
+    ("?", "this help"),
+    ("q", "quit"),
+]
+
+pub const PICTURE_HELP: [(str, str); 5] = [
+    ("+ -", "zoom in / out"),
+    ("h j k l", "move around"),
+    ("=", "fit the screen"),
+    ("?", "this help"),
+    ("q", "quit"),
+]

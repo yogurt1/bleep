@@ -1,0 +1,3 @@
+* text=auto eol=lf
+bleep/vendor/** -text linguist-vendored
+bleep/testdata/** binary

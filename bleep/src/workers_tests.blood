@@ -1,0 +1,87 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+/// Both workers on real files, through the channels the player uses.
+namespace bleep.workers
+
+const AV1: str = "bleep/testdata/av1.mkv"
+const ROOM: bleep.picture.Room = bleep.picture.Room { cols: 32, rows: 12, cell_w: 1, cell_h: 2 }
+
+test "video: every picture and subtitle in order, then an exact seek" {
+    provide { bleep.av.AvSys, std.tasks.PoolTasks } {
+        let orders = std.sync.Channel.new<bleep.video.Order>(0)
+        let items = std.sync.Channel.new<bleep.video.Item>(4)
+        let now = std.sync.Atomic.new<i64>(std.i64.MIN)
+        let shots: Vec<i64> = []
+        let words = ""
+        let after: Vec<i64> = []
+        scope {
+            let worker = fork {
+                provide { std.mem.Arena } {
+                    let job = bleep.video.Job { path: AV1, stream: 0, subtitles: 2, room: ROOM, max_pixels: 1_000_000, loops: false }
+                    bleep.video.run(job, orders, items, now)
+                }
+            }
+            let ended: u32 = 0
+            while ended < 2 {
+                let item = items.recv() catch { _ => { break } }
+                match move item {
+                    .Shot { gen, ms, w, h, picture } => {
+                        assert w == 64 && h == 48 && picture.w == 32 && picture.h == 24
+                        if gen == 0 { shots.push(ms) } else { after.push(ms) }
+                    }
+                    .Words { cue } => if ended == 0 { words = bleep.subs.plain(cue) }
+                    .Ended { gen } => {
+                        assert gen == ended
+                        ended += 1
+                        if ended == 1 { let _ = orders.send(.Seek { ms: 750, gen: 1 }) }
+                    }
+                }
+            }
+            std.sync.Channel.close(orders)
+            std.tasks.Task.join_ok(move worker)
+        }
+        std.sync.Channel.release(move orders)
+        std.sync.Channel.release(move items)
+        assert shots == [0, 100, 200, 300, 400, 500, 600, 700, 800, 900]
+        assert words == "Hello bleep"
+        assert after == [700, 800, 900]
+    }
+}
+
+test "sound: speed changes the length, not the place" {
+    provide { std.sys.Host, bleep.av.AvSys, bleep.sound.AudioSys, std.tasks.PoolTasks } {
+        assert bleep.sound.AudioSys.open(bleep.sound.RATE, bleep.sound.RING_FRAMES) == 0
+        defer bleep.sound.AudioSys.close()
+        bleep.sound.AudioSys.gain(0.0)
+        let orders = std.sync.Channel.new<bleep.audio.Play>(0)
+        let notes = std.sync.Channel.new<bleep.audio.Note>(0)
+        scope {
+            let worker = fork {
+                provide { std.mem.Arena } { bleep.audio.run(bleep.audio.Job { path: AV1, stream: 1 }, orders, notes) }
+            }
+            let gen: u32 = 0
+            for (speed, from, want) in [(200u32, 0i64, 24_000i64), (100, 500, 24_000), (25, 900, 19_200)] {
+                gen += 1
+                let _ = orders.send(bleep.audio.Play { ms: from, speed, gen })
+                let start: i64 = -1
+                loop {
+                    match notes.recv() catch { _ => { break } } {
+                        .Started { gen: g, ms, at } => {
+                            assert g == gen && ms <= from && ms > from - 30
+                            start = at.to_i64()
+                        }
+                        .Ended { gen: g, at } => {
+                            assert g == gen
+                            let made = at.to_i64() - start
+                            assert made > want - 3000 && made < want + 6000
+                            break
+                        }
+                    }
+                }
+            }
+            std.sync.Channel.close(orders)
+            std.tasks.Task.join_ok(move worker)
+        }
+        std.sync.Channel.release(move orders)
+        std.sync.Channel.release(move notes)
+    }
+}

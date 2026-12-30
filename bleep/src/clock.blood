@@ -1,0 +1,55 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+/// Where playback is. Pure arithmetic over a tick counter: frames the sound card has taken, or
+/// nanoseconds for files without sound.
+namespace bleep.clock
+
+pub struct Clock {
+    ticks_per_ms: u64,
+    /// Media time at tick `from`.
+    base_ms: i64,
+    from: u64,
+    /// Percent.
+    speed: u32,
+    /// Set after a seek: the position stays put until playback restarts from there.
+    held: bool,
+}
+
+pub fn Clock.new(ticks_per_ms: u64) -> Clock {
+    Clock { ticks_per_ms, base_ms: 0, from: 0, speed: 100, held: true }
+}
+
+pub fn Clock.position(c: Clock, tick: u64) -> i64 {
+    if c.held || tick <= c.from { return c.base_ms }
+    c.base_ms + ((tick - c.from) * c.speed.to_u64() / (c.ticks_per_ms * 100)).to_i64()
+}
+
+/// Freezes at `ms` until `start`.
+pub fn Clock.hold(mut c: Clock, ms: i64) {
+    c.base_ms = ms
+    c.held = true
+}
+
+/// Media time `ms` plays at `tick`, and time runs at `speed` percent from there.
+pub fn Clock.start(mut c: Clock, ms: i64, tick: u64, speed: u32) {
+    c.base_ms = ms
+    c.from = tick
+    c.speed = speed
+    c.held = false
+}
+
+/// The sound card's counter moves in steps of about 10 ms. This fills in the steps from the
+/// system clock, so pictures are not shown up to a step late.
+pub struct Heard { ticks: u64 = 0, since_ns: u64 = 0 }
+
+/// Longest gap filled in. A stopped card must not look like a running one.
+const STEP_NS: u64 = 20_000_000
+
+/// The counter at `now_ns`, given its last reading `ticks`. Never moves back while `ticks` grows.
+pub fn Heard.at(mut h: Heard, ticks: u64, now_ns: u64, ticks_per_ms: u64, stopped: bool) -> u64 {
+    if ticks != h.ticks || stopped {
+        h.ticks = ticks
+        h.since_ns = now_ns
+    }
+    let gone = std.num.min(now_ns - std.num.min(h.since_ns, now_ns), STEP_NS)
+    ticks + gone * ticks_per_ms / 1_000_000
+}

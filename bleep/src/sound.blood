@@ -1,0 +1,27 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+/// Audio output through miniaudio. One device at a time; samples are interleaved stereo.
+namespace bleep.sound
+
+pub const RATE: u32 = 48000
+pub const CHANNELS: u64 = 2
+/// Half a second. A flush empties it at once, so its length costs no response time.
+pub const RING_FRAMES: u32 = 24000
+
+shareable extern service AudioSys {
+    /// Opens the default device with room for `ring_frames`. 0 on success.
+    fn open(rate: u32, ring_frames: u32) -> i32 = "bleep_audio_open";
+    /// Queues samples and returns how many frames fitted. One producer thread only.
+    fn push(samples: [f32]) -> u64 = "bleep_audio_push";
+    /// Drops what is queued and returns the `played` index of the next pushed frame.
+    fn flush() -> u64 = "bleep_audio_flush";
+    /// The `played` index just past the last queued frame. Producer thread only.
+    fn pushed() -> u64 = "bleep_audio_pushed";
+    /// Index of the next frame the device will take. The master clock.
+    fn played() -> u64 = "bleep_audio_played";
+    /// Frames between the clock and the speaker.
+    fn latency() -> u32 = "bleep_audio_latency";
+    fn pause(on: i32) = "bleep_audio_pause";
+    /// 0 is silent, 1 is the file's own level.
+    fn gain(level: f32) = "bleep_audio_gain";
+    fn close() = "bleep_audio_close";
+}

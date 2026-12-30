@@ -1,0 +1,48 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+namespace bleep.kitty
+
+fn flat(w: u32, h: u32, bpp: u32) -> bleep.picture.Picture {
+    bleep.picture.Picture { w, h, bpp, pixels: Vec.filled<u8>((w * h * bpp).to_u64(), 200) }
+}
+
+const AT: bleep.picture.Fit = bleep.picture.Fit { col: 2, row: 1, cols: 8, rows: 3, w: 40, h: 40 }
+
+test "a picture larger than one escape arrives whole and in place" {
+    let out = std.bytes.Bytes.new()
+    push_picture(mut out, 7, flat(60, 40, 3), AT, 3, 4)
+    let t = vt.Terminal.new(24, 80)
+    t.feed(out.view_of())
+    assert t.kitty_image_count() == 1 && !t.kitty_has_pending()
+    let shown = t.kitty_placements_sorted(false)
+    assert shown.len() == 1
+    let p = shown[0].clone()
+    assert p.image_id == 7 && p.src_w == 60 && p.src_h == 40 && p.cols == 8 && p.rows == 3
+    assert p.anchor is .Absolute { abs_row: 5, col: 5, .. }
+}
+
+test "alternating ids leaves one picture, and deleting leaves none" {
+    let t = vt.Terminal.new(24, 80)
+    for id in 1u32..4u32 {
+        let out = std.bytes.Bytes.new()
+        push_picture(mut out, id, flat(8, 8, 4), AT, 0, 0)
+        if id > 1 { push_delete(mut out, id - 1) }
+        t.feed(out.view_of())
+        assert t.kitty_image_count() == 1
+    }
+    let out = std.bytes.Bytes.new()
+    push_delete(mut out, 3)
+    t.feed(out.view_of())
+    assert t.kitty_image_count() == 0
+    assert t.kitty_used_bytes() == 0
+}
+
+test "text drawn over a picture does not remove it, and the cursor stays" {
+    let t = vt.Terminal.new(24, 80)
+    t.feed_str("ab")
+    let out = std.bytes.Bytes.new()
+    push_picture(mut out, 1, flat(8, 8, 3), AT, 0, 0)
+    t.feed(out.view_of())
+    t.feed_str("c")
+    assert t.cell(0, 2).codepoint() == 99
+    assert t.kitty_placement_count() == 1
+}

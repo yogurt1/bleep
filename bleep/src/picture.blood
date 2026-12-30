@@ -1,0 +1,85 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+/// Pictures and how they fit the terminal.
+namespace bleep.picture
+
+/// Packed 8-bit rows: RGB when `bpp` is 3, straight-alpha RGBA when it is 4.
+pub struct Picture { w: u32, h: u32, bpp: u32, pixels: Vec<u8> }
+
+/// Room for a picture: cells, and the pixels in one of them.
+@derive(Copy, std.Eq, std.Show)
+pub struct Room { cols: u32, rows: u32, cell_w: u32, cell_h: u32 }
+
+/// The cells a picture takes, centred in its room, and the pixels to scale it to.
+@derive(Copy, std.Eq, std.Show)
+pub struct Fit { col: u32, row: u32, cols: u32, rows: u32, w: u32, h: u32 }
+
+/// The largest fit for a `w` by `h` picture that keeps its shape, scaled down further to
+/// `max_pixels` for the terminal to stretch back.
+pub fn fit(w: u32, h: u32, room: Room, max_pixels: u64) -> Fit {
+    let sw = std.num.max(w, 1).to_u64()
+    let sh = std.num.max(h, 1).to_u64()
+    let rw = std.num.max(room.cols * room.cell_w, 1).to_u64()
+    let rh = std.num.max(room.rows * room.cell_h, 1).to_u64()
+    let wide = sw * rh > sh * rw
+    let pw = if wide { rw } else { std.num.max(sw * rh / sh, 1) }
+    let ph = if wide { std.num.max(sh * rw / sw, 1) } else { rh }
+    let cw = std.num.max(room.cell_w, 1).to_u64()
+    let ch = std.num.max(room.cell_h, 1).to_u64()
+    let cols = std.num.clamp((pw + cw / 2) / cw, 1, std.num.max(room.cols, 1).to_u64())
+    let rows = std.num.clamp((ph + ch / 2) / ch, 1, std.num.max(room.rows, 1).to_u64())
+    let out_w = cols * cw
+    let out_h = rows * ch
+    let percent: u64 = 100
+    while percent > 5 && out_w * percent / 100 * (out_h * percent / 100) > max_pixels { percent -= 5 }
+    Fit {
+        col: (std.num.max(room.cols, 1) - cols.to_u32()) / 2,
+        row: (std.num.max(room.rows, 1) - rows.to_u32()) / 2,
+        cols: cols.to_u32(),
+        rows: rows.to_u32(),
+        w: std.num.max(out_w * percent / 100, 1).to_u32(),
+        h: std.num.max(out_h * percent / 100, 1).to_u32(),
+    }
+}
+
+/// `p` after `turns` clockwise quarter turns.
+pub fn turned(move p: Picture, turns: i32) -> Picture {
+    if turns == 0 { return p }
+    let w = p.w.to_u64()
+    let h = p.h.to_u64()
+    let bpp = p.bpp.to_u64()
+    let half = turns == 2
+    let nw = if half { w } else { h }
+    let nh = if half { h } else { w }
+    let out: Vec<u8> = Vec.with_capacity<u8>(p.pixels.len())
+    let from: [u8] = p.pixels.view_of()
+    for y in 0..nh {
+        for x in 0..nw {
+            let (sx, sy) = if half { (w - 1 - x, h - 1 - y) } else if turns == 1 { (y, h - 1 - x) } else { (w - 1 - y, x) }
+            let at = (sy * w + sx) * bpp
+            for k in 0..bpp { out.push(from[at + k]) }
+        }
+    }
+    Picture { w: nw.to_u32(), h: nh.to_u32(), bpp: p.bpp, pixels: out }
+}
+
+/// Draws `p` with half blocks, two pixels to a cell, its top left at `col`, `row`.
+/// For terminals without graphics.
+pub fn paint_blocks(mut g: terminal.Grid, p: Picture, col: u64, row: u64) {
+    let w = p.w.to_u64()
+    let half: std.text.Char = '▀'
+    for y in 0..p.h.to_u64() / 2 {
+        for x in 0..w {
+            let style = terminal.Style { fg: color_at(p, x, y * 2), bg: color_at(p, x, y * 2 + 1), attr: terminal.Attr { bits: 0 } }
+            terminal.put_char(mut g, col + x, row + y, half, style)
+        }
+    }
+}
+
+/// See-through pixels are drawn over black.
+priv fn color_at(p: Picture, x: u64, y: u64) -> terminal.Color {
+    let at = (y * p.w.to_u64() + x) * p.bpp.to_u64()
+    let a: u32 = if p.bpp == 4 { p.pixels[at + 3].to_u32() } else { 255 }
+    terminal.rgb(dim(p.pixels[at], a), dim(p.pixels[at + 1], a), dim(p.pixels[at + 2], a))
+}
+
+priv fn dim(v: u8, alpha: u32) -> u8 { (v.to_u32() * alpha / 255).to_u8() }

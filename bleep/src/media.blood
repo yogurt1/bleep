@@ -1,0 +1,78 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+/// Looks into a file and decides how it is played.
+namespace bleep.media
+
+@derive(Copy, std.Eq, std.Show)
+pub enum Fault { Unreadable, Empty }
+
+pub fn read(path: str) -> bleep.player.Media needs { bleep.av.AvSys, std.sys.Fs, std.mem.Arena } fails { Fault } {
+    let f = bleep.av.open(path) catch { _ => { fail Fault.Unreadable } }
+    defer bleep.av.AvSys.close(f)
+    let info = bleep.av.describe(f)
+    let video = info.pick(.Video) ?? -1
+    let audio = info.pick(.Audio) ?? -1
+    let cover = info.pick(.Cover) ?? -1
+    if video < 0 && audio < 0 && cover < 0 { fail Fault.Empty }
+
+    let still: Option<image.Image> = .None
+    let mode: bleep.keys.Mode = .Video
+    if video < 0 {
+        mode = if audio >= 0 { .Audio } else { .Still }
+        if cover >= 0 { still = bleep.still.cover(f, cover) }
+    } else if audio < 0 {
+        let look = bleep.still.first(f, video)
+        if look.pictures < 2 {
+            mode = .Still
+            still = look.image
+        } else if loops(info, video) { mode = .Animation }
+    }
+    if mode == .Still && still is .None { fail Fault.Empty }
+
+    let tracks: Vec<bleep.player.Track> = []
+    let track: i64 = -1
+    if mode == .Video {
+        for s in info.streams {
+            if s.kind != .Subtitle || !bleep.subs.is_text(s.codec) { continue }
+            if s.is_default && track < 0 { track = tracks.len().to_i64() }
+            tracks.push(bleep.player.Track { name: track_name(s, tracks.len() + 1), stream: s.index, path: "" })
+        }
+        let files = bleep.subs.beside(path)
+        if track < 0 && files.len() > 0 { track = tracks.len().to_i64() }
+        for file in files { tracks.push(bleep.player.Track { name: clean(std.path.file_name(file) ?? file.clone()), stream: -1, path: file.clone() }) }
+    }
+    bleep.player.Media {
+        path: path.clone(),
+        title: clean(if info.title == "" { std.path.file_name(path) ?? path.clone() } else { info.title.clone() }),
+        artist: clean(info.artist),
+        album: clean(info.album),
+        duration_ms: info.duration_ms,
+        mode,
+        video,
+        audio,
+        still,
+        tracks,
+        track,
+    }
+}
+
+/// Files must not be able to send commands to the terminal through their names and tags.
+fn clean(s: str) -> str { terminal.sanitize(s) }
+
+/// `ru Forced`, `ru`, `Forced`, or the track's number.
+priv fn track_name(s: bleep.av.Stream, number: u64) -> str {
+    let name = clean(std.text.trim("${s.lang} ${s.title}"))
+    if name == "" { "$number" } else { name }
+}
+
+/// Formats made to go round and round.
+priv fn loops(info: bleep.av.Info, video: i32) -> bool {
+    for s in info.streams {
+        if s.index == video {
+            return match s.codec {
+                "gif" | "apng" | "webp" | "webp_anim" | "awebp" => true
+                _ => false
+            }
+        }
+    }
+    false
+}

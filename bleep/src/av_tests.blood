@@ -1,0 +1,41 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+namespace bleep.av
+
+// Tests run from the workspace root.
+const AV1: str = "bleep/testdata/av1.mkv"
+const COVER: str = "bleep/testdata/cover.mp3"
+
+test "describes a video with sound and subtitles" {
+    provide { AvSys, std.mem.Arena } {
+        let f = open(AV1)?
+        defer AvSys.close(f)
+        let info = describe(f)
+        assert info.streams.len() == 3
+        assert info.streams[0].kind == .Video && info.streams[0].codec == "av1"
+        assert info.streams[1].kind == .Audio && info.streams[1].codec == "opus"
+        assert info.streams[2].kind == .Subtitle && info.streams[2].codec == "subrip"
+        assert (info.duration_ms ?? 0) >= 1000
+        assert (info.pick(.Audio) ?? -1) == 1
+        assert info.pick(.Cover) is .None
+    }
+}
+
+test "an album cover is not a video, and tags are read" {
+    provide { AvSys, std.mem.Arena } {
+        let f = open(COVER)?
+        defer AvSys.close(f)
+        let info = describe(f)
+        assert info.pick(.Video) is .None
+        assert (info.pick(.Cover) ?? -1) == 1
+        assert info.title == "Tone" && info.artist == "bleep" && info.album == ""
+    }
+}
+
+test "a missing file is a fault, not a crash" {
+    provide { AvSys, std.mem.Arena } {
+        AvSys.log_level(LOG_QUIET)
+        let failed = false
+        try { let _ = open("bleep/testdata/none.mkv")? } catch { _ => { failed = true } }
+        assert failed
+    }
+}

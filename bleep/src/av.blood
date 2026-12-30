@@ -1,0 +1,151 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+/// libav (FFmpeg) as Blood sees it: opaque handles, the calls bleep makes, and what a file holds.
+namespace bleep.av
+
+@repr(transparent) @derive(Copy) pub struct Format { priv raw: u64 }
+@repr(transparent) @derive(Copy) pub struct Decoder { priv raw: u64 }
+@repr(transparent) @derive(Copy) pub struct Packet { priv raw: u64 }
+@repr(transparent) @derive(Copy) pub struct Frame { priv raw: u64 }
+@repr(transparent) @derive(Copy) pub struct Scaler { priv raw: u64 }
+@repr(transparent) @derive(Copy) pub struct Tempo { priv raw: u64 }
+
+/// Raw calls. `bleep_av_*` live and are explained in `c/av.c`, the rest are libav's own.
+/// `shareable` lets worker tasks decode; one handle still belongs to one task at a time.
+shareable extern service AvSys {
+    fn log_level(level: i32) = "av_log_set_level";
+
+    fn open(path: std.ffi.CStr) -> Option<Format> = "bleep_av_open";
+    fn close(f: Format) = "bleep_av_close";
+    fn duration_ms(f: Format) -> i64 = "bleep_av_duration_ms";
+    fn seek(f: Format, ms: i64) -> i32 = "bleep_av_seek";
+    fn stream_count(f: Format) -> i32 = "bleep_av_stream_count";
+    fn stream_kind(f: Format, stream: i32) -> i32 = "bleep_av_stream_kind";
+    fn stream_is_default(f: Format, stream: i32) -> i32 = "bleep_av_stream_is_default";
+    fn stream_codec(f: Format, stream: i32, mut out: [u8]) -> u64 = "bleep_av_stream_codec";
+    fn tag(f: Format, stream: i32, key: std.ffi.CStr, mut out: [u8]) -> u64 = "bleep_av_tag";
+    fn keep(f: Format, a: i32, b: i32) = "bleep_av_keep";
+    fn cover(f: Format, stream: i32) -> Packet = "bleep_av_cover";
+
+    fn decoder(f: Format, stream: i32) -> Option<Decoder> = "bleep_av_decoder";
+    fn decoder_free(d: Decoder) = "bleep_av_decoder_free";
+    fn decoder_flush(d: Decoder) = "avcodec_flush_buffers";
+    fn send_packet(d: Decoder, p: Option<Packet>) -> i32 = "avcodec_send_packet";
+    fn receive_frame(d: Decoder, fr: Frame) -> i32 = "avcodec_receive_frame";
+    fn subtitle(d: Decoder, p: Packet, mut out: [u8]) -> i64 = "bleep_av_subtitle";
+
+    fn packet_alloc() -> Option<Packet> = "av_packet_alloc";
+    fn packet_free(p: Packet) = "bleep_av_packet_free";
+    fn packet_unref(p: Packet) = "av_packet_unref";
+    fn packet_stream(p: Packet) -> i32 = "bleep_av_packet_stream";
+    fn packet_ms(f: Format, p: Packet) -> i64 = "bleep_av_packet_ms";
+    fn packet_len_ms(f: Format, p: Packet) -> i64 = "bleep_av_packet_len_ms";
+    fn read_packet(f: Format, p: Packet) -> i32 = "av_read_frame";
+
+    fn frame_alloc() -> Option<Frame> = "av_frame_alloc";
+    fn frame_free(fr: Frame) = "bleep_av_frame_free";
+    fn frame_ms(f: Format, stream: i32, fr: Frame) -> i64 = "bleep_av_frame_ms";
+    fn frame_len_ms(f: Format, stream: i32, fr: Frame) -> i64 = "bleep_av_frame_len_ms";
+    fn frame_size(fr: Frame) -> u64 = "bleep_av_frame_size";
+    fn frame_turns(fr: Frame) -> i32 = "bleep_av_frame_turns";
+    fn frame_samples(fr: Frame, mut out: [f32]) = "bleep_av_frame_samples";
+
+    fn scaler() -> Option<Scaler> = "bleep_av_scaler";
+    fn scaler_free(s: Scaler) = "bleep_av_scaler_free";
+    fn scale(s: Scaler, fr: Frame, w: u32, h: u32, bpp: u32, mut out: [u8]) -> i32 = "bleep_av_scale";
+
+    fn tempo(like: Frame, percent: u32) -> Option<Tempo> = "bleep_av_tempo";
+    fn tempo_free(t: Tempo) = "bleep_av_tempo_free";
+    fn tempo_push(t: Tempo, fr: Option<Frame>) -> i32 = "bleep_av_tempo_push";
+    fn tempo_pull(t: Tempo, fr: Frame) -> i64 = "bleep_av_tempo_pull";
+}
+
+/// Silences libav's own messages, which would land on top of the interface.
+pub const LOG_QUIET: i32 = -8
+
+@derive(Copy, std.Eq, std.Show)
+pub enum Kind { Video, Audio, Subtitle, Cover, Other }
+
+/// `lang` and `title` are empty when the file does not say.
+pub struct Stream { index: i32, kind: Kind, codec: str, lang: str, title: str, is_default: bool }
+
+pub struct Info {
+    /// `None` when the container does not say.
+    duration_ms: Option<i64>,
+    title: str,
+    artist: str,
+    album: str,
+    streams: Vec<Stream>,
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub enum Fault { Unreadable }
+
+pub fn open(path: str) -> Format needs { AvSys, std.mem.Arena } fails { Fault } {
+    // Without the prefix libav takes `a:b.mp4` for a protocol called `a`.
+    let name = std.ffi.CStr.from_str("file:$path") ?? fail Fault.Unreadable
+    let .Some(f) = AvSys.open(name) else { fail Fault.Unreadable }
+    f
+}
+
+/// What an open file holds.
+pub fn describe(f: Format) -> Info needs { AvSys } {
+    let streams: Vec<Stream> = []
+    let sound: i32 = -1
+    for i in 0..AvSys.stream_count(f) {
+        let kind = kind_of(AvSys.stream_kind(f, i))
+        if kind == .Audio && sound < 0 { sound = i }
+        streams.push(Stream {
+            index: i,
+            kind,
+            codec: text { mut out => AvSys.stream_codec(f, i, mut out) },
+            lang: text { mut out => AvSys.tag(f, i, c"language", mut out) },
+            title: text { mut out => AvSys.tag(f, i, c"title", mut out) },
+            is_default: AvSys.stream_is_default(f, i) != 0,
+        })
+    }
+    let ms = AvSys.duration_ms(f)
+    Info {
+        duration_ms: if ms < 0 { .None } else { .Some(ms) },
+        title: file_tag(f, sound, c"title"),
+        artist: file_tag(f, sound, c"artist"),
+        album: file_tag(f, sound, c"album"),
+        streams,
+    }
+}
+
+/// The stream of `kind` to play: the one marked default, else the first.
+pub fn Info.pick(info: Info, kind: Kind) -> Option<i32> {
+    let first: Option<i32> = .None
+    for s in info.streams {
+        if s.kind != kind { continue }
+        if s.is_default { return .Some(s.index) }
+        if first is .None { first = .Some(s.index) }
+    }
+    first
+}
+
+/// Matches `bleep_av_stream_kind` in `c/av.c`.
+priv fn kind_of(raw: i32) -> Kind {
+    match raw {
+        0 => .Video
+        1 => .Audio
+        2 => .Subtitle
+        3 => .Cover
+        _ => .Other
+    }
+}
+
+/// Ogg and Opus keep their tags on the sound stream, everything else on the file.
+priv fn file_tag(f: Format, sound: i32, key: std.ffi.CStr) -> str needs { AvSys } {
+    let whole = text { mut out => AvSys.tag(f, -1, key, mut out) }
+    if whole.len() > 0 || sound < 0 { return whole }
+    text { mut out => AvSys.tag(f, sound, key, mut out) }
+}
+
+/// Runs `fill` over a buffer and takes the text it wrote, empty if that is not UTF-8.
+priv fn text(fill: (mut [u8]) -> u64) -> str {
+    let buf: Vec<u8> = Vec.filled<u8>(1024, 0)
+    let n = fill(mut buf.slice_mut(0, 1024))
+    let cut = std.bytes.utf8_safe_prefix_len(buf.view_of(), n)
+    std.bytes.to_str(buf.view_of()[0..cut]) ?? ""
+}

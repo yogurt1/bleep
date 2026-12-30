@@ -1,0 +1,65 @@
+#!/usr/bin/env bash
+#MISE description="Build the static FFmpeg and dav1d libraries that bleep links"
+# Blood compiles single C files but cannot run configure, make or meson, so this
+# script downloads the sources, builds them and copies the result into bleep/vendor/ffmpeg.
+# Needs clang, make, pkg-config, zlib headers, and nasm on x86-64.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+
+root=$PWD
+target=$(uname -s)-$(uname -m)
+build=$root/third_party/build/$target
+prefix=$build/prefix
+vendor=$root/bleep/vendor/ffmpeg
+jobs=${JOBS:-$(getconf _NPROCESSORS_ONLN)}
+
+die() { echo "deps: $*" >&2; exit 1; }
+
+# Rebuild only when a version, this script or the platform changes.
+stamp="$target $(git hash-object third_party/libs.json mise-tasks/deps | tr '\n' ' ')"
+if [ "$(cat "$vendor/.stamp" 2>/dev/null || true)" = "$stamp" ]; then
+    echo "deps: up to date"
+    exit 0
+fi
+
+tools=(clang make pkg-config meson ninja)
+case $target in *x86_64) tools+=(nasm) ;; esac
+for tool in "${tools[@]}"; do
+    command -v "$tool" >/dev/null || die "$tool is not installed"
+done
+mise-tasks/sources
+
+# Match Blood's own minimum, or the linker warns about every object file.
+export MACOSX_DEPLOYMENT_TARGET=15.0
+export CC=clang
+rm -rf "$build"
+mkdir -p "$build/ffmpeg"
+
+echo "deps: building dav1d"
+{
+    meson setup "$build/dav1d" third_party/dav1d --prefix="$prefix" --libdir=lib \
+        --buildtype=release --default-library=static -Denable_tools=false -Denable_tests=false
+    ninja -C "$build/dav1d" -j "$jobs" install
+} >"$build/dav1d.log" 2>&1 || { tail -30 "$build/dav1d.log" >&2; die "dav1d failed, see $build/dav1d.log"; }
+
+echo "deps: building FFmpeg"
+(
+    cd "$build/ffmpeg"
+    # Only our own prefix, so a system dav1d can never be picked up instead.
+    PKG_CONFIG_LIBDIR=$prefix/lib/pkgconfig "$root/third_party/ffmpeg/configure" \
+        --prefix="$prefix" --cc=clang --pkg-config-flags=--static \
+        --enable-static --disable-shared --enable-pic --disable-debug \
+        --disable-autodetect --disable-programs --disable-doc --disable-network \
+        --disable-avdevice --disable-encoders --disable-muxers \
+        --enable-zlib --enable-libdav1d
+    make -j "$jobs"
+    make install
+) >"$build/ffmpeg.log" 2>&1 || { tail -30 "$build/ffmpeg.log" >&2; die "FFmpeg failed, see $build/ffmpeg.log"; }
+
+# Blood refuses symlinks inside a package, so these are real copies.
+rm -rf "$vendor"
+mkdir -p "$vendor/lib"
+cp -R "$prefix/include" "$vendor/include"
+cp "$prefix"/lib/*.a "$vendor/lib/"
+echo "$stamp" >"$vendor/.stamp"
+echo "deps: ready in bleep/vendor/ffmpeg"

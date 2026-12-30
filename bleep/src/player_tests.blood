@@ -1,0 +1,21 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+namespace bleep.player
+
+fn told(mut u: terminal.Screen, answer: str) -> bool {
+    let bytes = std.bytes.of_str(answer)
+    u.keys_from_start()
+    let ev = u.read_event(bytes.view_of())
+    learn(mut u, ev)
+}
+
+test "graphics and files are used once the terminal says it can" {
+    provide { std.sys.Host } {
+        let u = terminal.Screen.from_caps(terminal.Caps { color: .Truecolor, glyphs: .Block, glyph_override: false }, .Dark, 80, 24)
+        assert !(u.caps.resolve_image_protocol() is .Kitty)
+        assert !told(mut u, "\u{1b}_Gi=31337;OK\u{1b}\\")
+        assert u.caps.resolve_image_protocol() is .Kitty
+        assert !told(mut u, "\u{1b}_Gi=$FILE_QUESTION;EBADF:no such file\u{1b}\\")
+        assert told(mut u, "\u{1b}_Gi=$FILE_QUESTION;OK\u{1b}\\")
+        assert !told(mut u, "q")
+    }
+}

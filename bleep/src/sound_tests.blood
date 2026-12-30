@@ -1,0 +1,41 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+namespace bleep.sound
+
+// Without a sound card miniaudio falls back to its null device, which keeps time the same way.
+test "the clock follows playback and stops on pause" {
+    provide { std.sys.Host, AudioSys } {
+        assert AudioSys.open(48000, 24000) == 0
+        defer AudioSys.close()
+        let silence: Vec<f32> = Vec.filled<f32>(48000 * CHANNELS, 0.0)
+        assert AudioSys.push(silence.items.slice(0, silence.len())) == 24000
+        for _ in 0..100 {
+            if AudioSys.played() > 0 { break }
+            std.sys.Clock.sleep(std.time.millis(10))
+        }
+        assert AudioSys.played() > 0
+        AudioSys.pause(1)
+        std.sys.Clock.sleep(std.time.millis(50))
+        let held = AudioSys.played()
+        std.sys.Clock.sleep(std.time.millis(50))
+        assert AudioSys.played() == held
+        assert held < 24000
+    }
+}
+
+test "a flush drops queued sound, even on pause" {
+    provide { std.sys.Host, AudioSys } {
+        assert AudioSys.open(RATE, RING_FRAMES) == 0
+        defer AudioSys.close()
+        AudioSys.pause(1)
+        let silence: Vec<f32> = Vec.filled<f32>(RING_FRAMES.to_u64() * CHANNELS, 0.0)
+        assert AudioSys.push(silence.view_of()) == RING_FRAMES.to_u64()
+        assert AudioSys.push(silence.view_of()) == 0
+        assert AudioSys.flush() == RING_FRAMES.to_u64()
+        for _ in 0..200 {
+            if AudioSys.played() == RING_FRAMES.to_u64() { break }
+            std.sys.Clock.sleep(std.time.millis(10))
+        }
+        assert AudioSys.played() == RING_FRAMES.to_u64()
+        assert AudioSys.push(silence.view_of()) == RING_FRAMES.to_u64()
+    }
+}

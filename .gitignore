@@ -1,0 +1,13 @@
+.blood/
+*.exe
+*.dll
+*.pdb
+*.lib
+*.exp
+*.o
+*.obj
+
+# Downloaded and built by `mise run deps`
+/third_party/*
+!/third_party/libs.json
+/bleep/vendor/ffmpeg/

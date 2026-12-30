@@ -1,0 +1,61 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+namespace bleep.ui
+
+fn scene() -> Scene {
+    Scene {
+        mode: .Video, title: "film.mkv", artist: "", album: "", position_ms: 65_000, duration_ms: .Some(130_000),
+        paused: false, speed: 125, volume: 80, muted: false, subtitles: "ru", lines: [], zoom: 100, help: false,
+    }
+}
+
+fn row(g: terminal.Grid, y: u64) -> str {
+    let out = ""
+    for x in 0..g.cols {
+        let c = terminal.cell_text(g, x, y)
+        out.push(if c == "" { " " } else { c })
+    }
+    std.text.trim_end(out)
+}
+
+test "status, bar and title" {
+    let g = terminal.new_grid(40, 10)
+    paint(mut g, scene())
+    assert row(g, 8) == " 1:05 ━━━━━━━━━━━━━━────────────── 2:10"
+    assert row(g, 9) == " playing  1.25x  vol 80 %  subs: ru"
+    let wide = terminal.new_grid(60, 10)
+    paint(mut wide, scene())
+    assert row(wide, 9) == " playing  1.25x  vol 80 %  subs: ru                film.mkv"
+}
+
+test "subtitles are centred just above the bar, long ones wrap" {
+    let g = terminal.new_grid(40, 10)
+    let s = scene()
+    s.lines = [[bleep.subs.Span { text: "one two", italic: true, bold: false }]]
+    paint(mut g, s)
+    assert row(g, 7) == "                one two"
+    s.lines = [[bleep.subs.Span { text: "a line of words that is too long for the window", italic: false, bold: false }]]
+    terminal.clear(mut g)
+    paint(mut g, s)
+    assert row(g, 6) == "  a line of words that is too long for"
+    assert row(g, 7) == "               the window"
+}
+
+test "times and speeds" {
+    assert time(-5) == "0:00" && time(61_999) == "1:01" && time(3_605_000) == "1:00:05"
+    assert speed_text(25) == "0.25x" && speed_text(50) == "0.5x" && speed_text(100) == "1x" && speed_text(200) == "2x"
+}
+
+test "nothing breaks in a tiny window" {
+    for cols in 1u64..20 {
+        for rows in 1u64..10 {
+            let g = terminal.new_grid(cols, rows)
+            for mode in [bleep.keys.Mode.Video, .Audio, .Still] {
+                let s = scene()
+                s.mode = mode
+                s.help = true
+                s.lines = [[bleep.subs.Span { text: "some words", italic: false, bold: false }]]
+                paint(mut g, s)
+            }
+        }
+    }
+}

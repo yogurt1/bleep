@@ -1,0 +1,41 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+namespace bleep.media
+
+test "a film: picture, sound and its default subtitles" {
+    provide { std.sys.Host, bleep.av.AvSys, std.mem.Arena } {
+        let m = read("bleep/testdata/av1.mkv")?
+        assert m.mode == .Video && m.video == 0 && m.audio == 1 && m.still is .None
+        assert m.title == "av1.mkv"
+        assert m.tracks.len() == 1 && m.tracks[0].stream == 2
+    }
+}
+
+test "a song: tags and cover" {
+    provide { std.sys.Host, bleep.av.AvSys, std.mem.Arena } {
+        let m = read("bleep/testdata/cover.mp3")?
+        assert m.mode == .Audio && m.video == -1
+        assert m.title == "Tone" && m.artist == "bleep"
+        let .Some(cover) = m.still else { assert false; return }
+        assert cover.w == 32 && cover.h == 32 && cover.pixels.len() == 32 * 32 * 4
+    }
+}
+
+test "a photo is one picture, turned upright" {
+    provide { std.sys.Host, bleep.av.AvSys, std.mem.Arena } {
+        let m = read("bleep/testdata/photo.jpg")?
+        assert m.mode == .Still
+        let .Some(img) = m.still else { assert false; return }
+        // Stored 48x32 with a note to turn it clockwise: red on the left ends up on top.
+        assert img.w == 32 && img.h == 48
+        assert img.pixels[0] > 200 && img.pixels[2] < 60
+        let end = img.pixels.len()
+        assert img.pixels[end - 4] < 60 && img.pixels[end - 2] > 200
+    }
+}
+
+test "what is not media is refused" {
+    provide { std.sys.Host, bleep.av.AvSys, std.mem.Arena } {
+        let none = try { let _ = read("bleep/testdata/absent.mkv")?; false } catch { f => f == .Unreadable }
+        assert none
+    }
+}

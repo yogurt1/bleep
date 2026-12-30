@@ -1,0 +1,23 @@
+#!/usr/bin/env bash
+#MISE description="Download the library sources pinned in third_party/libs.json"
+set -euo pipefail
+cd "$(dirname "$0")/../third_party"
+
+die() { echo "sources: $*" >&2; exit 1; }
+command -v jq >/dev/null || die "jq is not installed, run: mise install"
+
+jq -r 'to_entries[] | [.key, .value.repo, .value.tag, .value.commit] | @tsv' libs.json |
+while IFS=$'\t' read -r name repo tag commit; do
+    if [ -e "$name/.git" ] && [ "$(git -C "$name" rev-parse HEAD)" = "$commit" ]; then
+        echo "sources: $name $tag is here"
+        continue
+    fi
+    echo "sources: downloading $name $tag"
+    rm -rf "$name.part"
+    git -c advice.detachedHead=false clone --quiet --depth 1 --branch "$tag" "$repo" "$name.part" </dev/null
+    # A tag can be moved, a commit cannot.
+    got=$(git -C "$name.part" rev-parse HEAD)
+    [ "$got" = "$commit" ] || die "$name $tag is commit $got, libs.json says $commit"
+    rm -rf "$name"
+    mv "$name.part" "$name"
+done

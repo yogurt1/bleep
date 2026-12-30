@@ -1,0 +1,54 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+namespace bleep.subs
+
+fn parsed(event: str) -> Cue fails { std.NotFound } {
+    let bytes = std.bytes.of_str(event)
+    cue(bytes.view_of(), 100, 900) ?? fail std.NotFound {}
+}
+
+test "reads text, lines and styles" {
+    let c = parsed("0,0,Default,,0,0,0,,Hello, {\\i1}bleep{\\i0}\\N{\\b1\\i1}two{\\r} end")?
+    assert plain(c) == "Hello, bleep\ntwo end"
+    assert c.from_ms == 100 && c.to_ms == 1000
+    assert !c.lines[0][0].italic && c.lines[0][1].italic && !c.lines[0][1].bold
+    assert c.lines[1][0].bold && c.lines[1][0].italic && !c.lines[1][1].bold
+}
+
+test "keeps Russian text and skips drawings" {
+    assert plain(parsed("1,0,Default,,0,0,0,,Привет, {\\p1}m 0 0 l 10 10{\\p0}терминал")?) == "Привет, терминал"
+}
+
+test "decodes Windows-1251" {
+    let raw = std.bytes.of_str("0,0,Default,,0,0,0,,")
+    for b in [0xCFu8, 0xF0, 0xE8, 0xE2, 0xE5, 0xF2, 0x20, 0xB8, 0xA8] { raw.push(b) }
+    let c = cue(raw.view_of(), 0, 1000) ?? { assert false; return }
+    assert plain(c) == "Привет ёЁ"
+}
+
+test "subtitles cannot send commands to the terminal" {
+    let words = plain(parsed("0,0,Default,,0,0,0,,a\u{1b}[2Jb\u{1b}]0;title\u{7}c\u{9b}31md")?)
+    assert !terminal.has_term_hazard(words)
+}
+
+test "an event without text shows nothing" {
+    let raw = std.bytes.of_str("0,0,Default,,0,0,0,,{\\an8}")
+    assert cue(raw.view_of(), 0, 1000) is .None
+    let junk = std.bytes.of_str("no commas here")
+    assert cue(junk.view_of(), 0, 1000) is .None
+}
+
+fn at(ms: i64, words: str) -> Cue {
+    Cue { from_ms: ms, to_ms: ms + 1000, lines: [[Span { text: words.clone(), italic: false, bold: false }]] }
+}
+
+test "cues stay in order, overlap, and are not added twice" {
+    let cues: Vec<Cue> = []
+    add(mut cues, at(2000, "b"))
+    add(mut cues, at(1500, "a"))
+    add(mut cues, at(2000, "b"))
+    add(mut cues, at(2000, "c"))
+    assert cues.len() == 3
+    assert active(cues.view_of(), 1499).len() == 0
+    assert active(cues.view_of(), 2100) == [0, 1, 2]
+    assert active(cues.view_of(), 2500) == [1, 2]
+}
