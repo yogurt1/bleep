@@ -7,7 +7,9 @@
 #define MA_NO_ENGINE
 #define MA_NO_GENERATION
 #include "miniaudio.h"
+#include <fcntl.h>
 #include <stdatomic.h>
+#include <unistd.h>
 
 enum { CHANNELS = 2, FRAME_BYTES = CHANNELS * sizeof(float) };
 
@@ -16,8 +18,9 @@ static ma_pcm_rb ring;
 static uint64_t pushed;           // frames ever queued, producer only
 static _Atomic uint64_t taken;    // frames ever removed from the ring, played or dropped
 static _Atomic uint64_t drop_to;  // frames before this one are stale and must not be heard
+// Both can be set before the device is open.
 static _Atomic int paused;
-static _Atomic float gain;
+static _Atomic float gain = 1;
 
 static void render(ma_device *d, void *out, const void *in, ma_uint32 frames) {
     (void)d;
@@ -48,20 +51,29 @@ static void render(ma_device *d, void *out, const void *in, ma_uint32 frames) {
     atomic_store(&taken, at);
 }
 
+// ALSA writes about every device it cannot find straight to stderr, over the picture.
+static ma_result init_quietly(const ma_device_config *c) {
+    int null = open("/dev/null", O_WRONLY | O_CLOEXEC), old = fcntl(STDERR_FILENO, F_DUPFD_CLOEXEC, 3);
+    if (null >= 0 && old >= 0) dup2(null, STDERR_FILENO);
+    ma_result r = ma_device_init(NULL, c, &device);
+    if (null >= 0 && old >= 0) dup2(old, STDERR_FILENO);
+    if (null >= 0) close(null);
+    if (old >= 0) close(old);
+    return r;
+}
+
 // Opens the default device for stereo f32 with room for `ring_frames`. 0 on success.
 int32_t bleep_audio_open(uint32_t rate, uint32_t ring_frames) {
     pushed = 0;
     atomic_store(&taken, 0);
     atomic_store(&drop_to, 0);
-    atomic_store(&paused, 0);
-    atomic_store(&gain, 1);
     if (ma_pcm_rb_init(ma_format_f32, CHANNELS, ring_frames, NULL, NULL, &ring) != MA_SUCCESS) return -1;
     ma_device_config c = ma_device_config_init(ma_device_type_playback);
     c.playback.format = ma_format_f32;
     c.playback.channels = CHANNELS;
     c.sampleRate = rate;
     c.dataCallback = render;
-    if (ma_device_init(NULL, &c, &device) != MA_SUCCESS) {
+    if (init_quietly(&c) != MA_SUCCESS) {
         ma_pcm_rb_uninit(&ring);
         return -2;
     }
@@ -101,9 +113,45 @@ uint64_t bleep_audio_pushed(void) { return pushed; }
 // Index of the next frame the device will take. The master clock.
 uint64_t bleep_audio_played(void) { return atomic_load(&taken); }
 
-// How many frames sit in the device between render() and the speaker.
+#ifdef __APPLE__
+// What the device adds after its buffer. Wireless headphones add a lot.
+static uint32_t delay_after_buffer(void) {
+    static ma_uint32 known; // another device may take over at any time
+    static uint32_t frames;
+    ma_uint32 id = device.coreaudio.deviceObjectIDPlayback;
+    if (id == known) return frames;
+    ma_AudioObjectGetPropertyData_proc get = (ma_AudioObjectGetPropertyData_proc)device.pContext->coreaudio.AudioObjectGetPropertyData;
+    AudioObjectPropertyAddress at = {kAudioDevicePropertyLatency, kAudioObjectPropertyScopeOutput, 0};
+    UInt32 latency = 0, safety = 0, line = 0, size = sizeof(UInt32);
+    AudioStreamID streams[8] = {0};
+    get(id, &at, 0, NULL, &size, &latency);
+    at.mSelector = kAudioDevicePropertySafetyOffset;
+    size = sizeof(UInt32);
+    get(id, &at, 0, NULL, &size, &safety);
+    at.mSelector = kAudioDevicePropertyStreams;
+    size = sizeof streams;
+    if (get(id, &at, 0, NULL, &size, streams) == 0 && size >= sizeof streams[0]) {
+        at.mSelector = kAudioStreamPropertyLatency;
+        at.mScope = kAudioObjectPropertyScopeGlobal;
+        size = sizeof(UInt32);
+        get(streams[0], &at, 0, NULL, &size, &line);
+    }
+    known = id;
+    frames = latency + safety + line;
+    return frames;
+}
+#endif
+
+// How many frames are between render() and the speaker.
 uint32_t bleep_audio_latency(void) {
-    uint64_t n = (uint64_t)device.playback.internalPeriodSizeInFrames * device.playback.internalPeriods;
+    if (!device.pContext) return 0;
+    uint64_t n = device.playback.internalPeriodSizeInFrames;
+#ifdef __APPLE__
+    if (device.pContext->backend == ma_backend_coreaudio) n += delay_after_buffer();
+#else
+    // PulseAudio is asked to keep one period ready, the others fill the whole buffer.
+    if (device.pContext->backend != ma_backend_pulseaudio) n *= device.playback.internalPeriods;
+#endif
     return device.playback.internalSampleRate ? (uint32_t)(n * device.sampleRate / device.playback.internalSampleRate) : 0;
 }
 
@@ -113,4 +161,6 @@ void bleep_audio_gain(float g) { atomic_store(&gain, g); }
 void bleep_audio_close(void) {
     ma_device_uninit(&device);
     ma_pcm_rb_uninit(&ring);
+    atomic_store(&paused, 0);
+    atomic_store(&gain, 1);
 }

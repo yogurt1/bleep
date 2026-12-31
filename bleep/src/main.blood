@@ -3,10 +3,10 @@
 /// Exits 1 when it cannot, 2 on bad usage.
 namespace bleep
 
-const USAGE: str = "usage: bleep FILE\n\nShows a picture, or plays a film or a song. Press ? inside for the keys."
+const USAGE: str = "usage: bleep FILE\n\nShows a picture, or plays a film or a song. Inside, press ? for the keys and : for a\ncommand line; :help lists the commands."
 
 fn run(args: [str]) -> u8
-    needs { av.AvSys, sound.AudioSys, terminal.HostSys, std.os.Libc, std.os.ExitCleanup, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.mem.Arena, std.tasks.Tasks }
+    needs { av.AvSys, sound.AudioSys, shm.ShmSys, terminal.HostSys, std.os.Libc, std.os.ExitCleanup, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.mem.Arena, std.tasks.Tasks }
 {
     if args.len == 1 && (args[0] == "--help" || args[0] == "-h") {
         std.sys.Stdio.write_out("$USAGE\n") catch { _ => {} }
@@ -21,13 +21,10 @@ fn run(args: [str]) -> u8
         media.Fault.Unreadable => { std.sys.Stdio.eprintln("bleep: cannot read ${args[0]}"); return 1 }
         media.Fault.Empty => { std.sys.Stdio.eprintln("bleep: nothing to show in ${args[0]}"); return 1 }
     }
-    if m.audio >= 0 && sound.AudioSys.open(sound.RATE, sound.RING_FRAMES) != 0 {
-        if m.mode == .Audio {
-            std.sys.Stdio.eprintln("bleep: no sound output found")
-            return 1
-        }
-        // A film without sound is still worth watching.
-        m.audio = -1
+    // A film starts while its sound card is still opening, and is worth watching without one.
+    if m.mode == .Audio && sound.AudioSys.open(sound.RATE, sound.RING_FRAMES) != 0 {
+        std.sys.Stdio.eprintln("bleep: no sound output found")
+        return 1
     }
     defer sound.AudioSys.close()
     let h = terminal.Host.open_options(terminal.HostOptions { mouse: false })
@@ -42,5 +39,5 @@ fn run(args: [str]) -> u8
 }
 
 pub fn main() -> u8 {
-    provide { std.sys.Host, std.os.Libc, std.os.ExitCleanup, terminal.HostSys, av.AvSys, sound.AudioSys, std.tasks.PoolTasks, std.mem.Arena } { run(std.os.args()) }
+    provide { std.sys.Host, std.os.Libc, std.os.ExitCleanup, terminal.HostSys, av.AvSys, sound.AudioSys, shm.ShmSys, std.tasks.PoolTasks, std.mem.Arena } { run(std.os.args()) }
 }

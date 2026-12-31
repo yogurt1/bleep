@@ -1,0 +1,117 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+namespace bleep.command
+
+fn film() -> Around {
+    Around { mode: .Video, subtitles: ["ru", "en Forced"], sounds: ["ru Dub", "en"], speed: 100, volume: 50, zoom: 100 }
+}
+
+fn does(line: str) -> bleep.keys.Act {
+    match read(line, film()) {
+        .Do { act } => act
+        _ => .None
+    }
+}
+
+fn is_wrong(line: str) -> bool { read(line, film()) is .Wrong { .. } }
+
+test "any start of a name will do, and Vim's ways out work" {
+    for line in ["quit", "q", "q!", "qu", "x", "wq", "qa", " q "] { assert does(line) == .Quit }
+    assert does("pause") == .Pause && does("p") == .Pause && does("pl") == .PauseTo { on: false }
+    assert does("h") == .Help { page: .Commands } && does("keys") == .Help { page: .Keys }
+    assert does("") == .None && !is_wrong("")
+    assert is_wrong("nonsense") && is_wrong("quit now")
+}
+
+test "times" {
+    assert time("90") == .Some(90_000) && time("1:30") == .Some(90_000) && time("1:02:03") == .Some(3_723_000)
+    assert time("1.5") == .Some(1500) && time("0:00.25") == .Some(250)
+    for text in ["", "a", "1:60", "1:2:3:4", "1.x", ":", "-1"] { assert time(text) is .None }
+}
+
+test "going places" {
+    assert does("90") == .SeekTo { ms: 90_000 } && does("1:30") == .SeekTo { ms: 90_000 }
+    assert does("seek 1:30") == .SeekTo { ms: 90_000 } && does("s 5") == .SeekTo { ms: 5000 }
+    assert does("+10") == .SeekBy { ms: 10_000 } && does("-1:00") == .SeekBy { ms: -60_000 }
+    assert does("50%") == .SeekPercent { percent: 50 } && does("$") == .SeekPercent { percent: 100 }
+    assert is_wrong("seek") && is_wrong("seek later") && is_wrong("120%")
+}
+
+test "speed and volume" {
+    assert does("speed 1.5") == .SpeedTo { percent: 150 } && does("sp 0.25x") == .SpeedTo { percent: 25 }
+    assert is_wrong("speed 3") && is_wrong("speed 1.1") && is_wrong("speed fast")
+    assert read("speed", film()) == .Tell { text: "speed 1x" }
+    assert does("vol 80") == .VolumeTo { percent: 80 } && does("volume 80%") == .VolumeTo { percent: 80 }
+    assert does("vol +10") == .VolumeTo { percent: 60 } && does("vol-90") == .VolumeTo { percent: 0 }
+    assert is_wrong("vol 150") && is_wrong("vol loud")
+    assert does("mute") == .MuteTo { on: true } && does("unm") == .MuteTo { on: false }
+}
+
+test "tracks by number and by name" {
+    assert does("sub 2") == .Subtitles { track: 1 } && does("sub off") == .Subtitles { track: -1 }
+    assert does("subtitles RU") == .Subtitles { track: 0 } && does("sub forced") == .Subtitles { track: 1 }
+    assert does("audio en") == .Sound { track: 1 }
+    assert is_wrong("sub 3") && is_wrong("audio off")
+    assert read("audio", film()) == .Tell { text: "1 ru Dub   2 en" }
+}
+
+test "pictures have their own commands" {
+    let photo = film()
+    photo.mode = .Still
+    assert read("zoom 200", photo) == .Do { act: .ZoomTo { percent: 200 } }
+    assert read("z fit", photo) == .Do { act: .ZoomReset }
+    assert read("speed 1", photo) is .Wrong { .. } && read("10", photo) is .Wrong { .. }
+    assert is_wrong("zoom 200")
+}
+
+test "a line typed in the Russian layout" {
+    assert does("й") == .Quit && does("ызуув 2") == .SpeedTo { percent: 200 }
+    assert is_wrong("что")
+}
+
+fn press(mut l: Line, key: u32, mods: u8) -> Typed {
+    l.key(terminal.Event.Key { code: key, mods, kind: terminal.KEY_PRESS }, .Video)
+}
+
+fn enter(mut l: Line, text: str) { for c in text.chars() { let _ = press(mut l, c, 0) } }
+
+test "editing" {
+    let l = Line {}
+    enter(mut l, "speed 15")
+    let _ = press(mut l, terminal.KEY_LEFT, 0)
+    enter(mut l, ".")
+    assert l.text() == "speed 1.5"
+    let _ = press(mut l, terminal.KEY_END, 0)
+    let _ = press(mut l, 'w', terminal.MOD_CTRL)
+    assert l.text() == "speed "
+    let _ = press(mut l, 'u', terminal.MOD_CTRL)
+    assert l.text() == ""
+    assert press(mut l, terminal.KEY_BACKSPACE, 0) == .Leave
+    assert press(mut l, terminal.KEY_ESCAPE, 0) == .Leave && press(mut l, terminal.KEY_ENTER, 0) == .Run
+}
+
+test "history" {
+    let l = Line {}
+    enter(mut l, "mute")
+    assert l.take() == "mute" && l.text() == ""
+    enter(mut l, "1:30")
+    let _ = l.take()
+    let _ = press(mut l, terminal.KEY_UP, 0)
+    assert l.text() == "1:30"
+    let _ = press(mut l, terminal.KEY_UP, 0)
+    let _ = press(mut l, terminal.KEY_UP, 0)
+    assert l.text() == "mute"
+    let _ = press(mut l, terminal.KEY_DOWN, 0)
+    let _ = press(mut l, terminal.KEY_DOWN, 0)
+    assert l.text() == ""
+}
+
+test "Tab goes through the commands that fit, and the hint names the first" {
+    let l = Line {}
+    enter(mut l, "s")
+    let _ = press(mut l, terminal.KEY_TAB, 0)
+    assert l.text() == "seek "
+    let _ = press(mut l, terminal.KEY_TAB, 0)
+    assert l.text() == "speed "
+    assert hint("sp", .Video) == "eed  0.25 to 2" && hint("speed ", .Video) == "  0.25 to 2"
+    assert hint("q", .Video) == "uit" && hint("nonsense", .Video) == "" && hint("speed 1", .Video) == ""
+}

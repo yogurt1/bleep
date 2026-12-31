@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
-#MISE description="Build the static FFmpeg and dav1d libraries that bleep links"
+#MISE description="Build the static libraries that bleep links: FFmpeg, dav1d, libass"
 # Blood compiles single C files but cannot run configure, make or meson, so this
-# script downloads the sources, builds them and copies the result into bleep/vendor/ffmpeg.
-# Needs clang, make, pkg-config, zlib headers, and nasm on x86-64.
+# script downloads the sources, builds them and copies the result into bleep/vendor/libs.
+# Needs clang, make, pkg-config, python3 and zlib headers, on Linux also gperf, on x86-64 also nasm.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
@@ -10,7 +10,7 @@ root=$PWD
 target=$(uname -s)-$(uname -m)
 build=$root/third_party/build/$target
 prefix=$build/prefix
-vendor=$root/bleep/vendor/ffmpeg
+vendor=$root/bleep/vendor/libs
 jobs=${JOBS:-$(getconf _NPROCESSORS_ONLN)}
 
 die() { echo "deps: $*" >&2; exit 1; }
@@ -22,8 +22,9 @@ if [ "$(cat "$vendor/.stamp" 2>/dev/null || true)" = "$stamp" ]; then
     exit 0
 fi
 
-tools=(clang make pkg-config meson ninja)
+tools=(clang make pkg-config python3 meson ninja)
 case $target in *x86_64) tools+=(nasm) ;; esac
+case $target in Linux-*) tools+=(gperf) ;; esac
 for tool in "${tools[@]}"; do
     command -v "$tool" >/dev/null || die "$tool is not installed"
 done
@@ -33,28 +34,78 @@ mise-tasks/sources
 export MACOSX_DEPLOYMENT_TARGET=15.0
 export CC=clang
 rm -rf "$build"
-mkdir -p "$build/ffmpeg"
+mkdir -p "$build"
+# Only our own prefix, so a system library can never be picked up instead.
+export PKG_CONFIG_LIBDIR=$prefix/lib/pkgconfig
 
-echo "deps: building dav1d"
-{
-    meson setup "$build/dav1d" third_party/dav1d --prefix="$prefix" --libdir=lib \
-        --buildtype=release --default-library=static -Denable_tools=false -Denable_tests=false
-    ninja -C "$build/dav1d" -j "$jobs" install
-} >"$build/dav1d.log" 2>&1 || { tail -30 "$build/dav1d.log" >&2; die "dav1d failed, see $build/dav1d.log"; }
+# lib [meson option...]
+meson_lib() {
+    local lib=$1
+    shift
+    echo "deps: building $lib"
+    {
+        meson setup "$build/$lib" "third_party/$lib" --prefix="$prefix" --libdir=lib \
+            --buildtype=release --default-library=static "$@"
+        ninja -C "$build/$lib" -j "$jobs"
+        # Fontconfig also has files for /etc and /usr. Nothing may leave the build folder.
+        DESTDIR=$build/$lib-installed ninja -C "$build/$lib" install
+        mkdir -p "$prefix"
+        cp -R "$build/$lib-installed$prefix/." "$prefix/"
+    } >"$build/$lib.log" 2>&1 || { tail -30 "$build/$lib.log" >&2; die "$lib failed, see $build/$lib.log"; }
+}
 
-echo "deps: building FFmpeg"
-(
-    cd "$build/ffmpeg"
-    # Only our own prefix, so a system dav1d can never be picked up instead.
-    PKG_CONFIG_LIBDIR=$prefix/lib/pkgconfig "$root/third_party/ffmpeg/configure" \
-        --prefix="$prefix" --cc=clang --pkg-config-flags=--static \
-        --enable-static --disable-shared --enable-pic --disable-debug \
-        --disable-autodetect --disable-programs --disable-doc --disable-network \
-        --disable-avdevice --disable-encoders --disable-muxers \
-        --enable-zlib --enable-libdav1d
-    make -j "$jobs"
-    make install
-) >"$build/ffmpeg.log" 2>&1 || { tail -30 "$build/ffmpeg.log" >&2; die "FFmpeg failed, see $build/ffmpeg.log"; }
+ffmpeg_lib() {
+    echo "deps: building ffmpeg"
+    local system=()
+    case $target in Darwin-*) system=(--enable-videotoolbox) ;; esac
+    mkdir -p "$build/ffmpeg"
+    (
+        cd "$build/ffmpeg"
+        "$root/third_party/ffmpeg/configure" \
+            --prefix="$prefix" --cc=clang --pkg-config-flags=--static \
+            --enable-static --disable-shared --enable-pic --disable-debug \
+            --disable-autodetect --disable-programs --disable-doc --disable-network \
+            --disable-avdevice --disable-encoders --disable-muxers \
+            --enable-zlib --enable-libdav1d ${system[@]+"${system[@]}"}
+        make -j "$jobs"
+        make install
+    ) >"$build/ffmpeg.log" 2>&1 || { tail -30 "$build/ffmpeg.log" >&2; die "ffmpeg failed, see $build/ffmpeg.log"; }
+}
+
+video() {
+    meson_lib dav1d -Denable_tools=false -Denable_tests=false
+    ffmpeg_lib
+}
+
+# Draws styled subtitles. macOS brings its own font lookup, Linux needs Fontconfig for it.
+text() {
+    local system=()
+    meson_lib freetype --auto-features=disabled &
+    local freetype=$!
+    meson_lib fribidi -Ddocs=false -Dbin=false -Dtests=false
+    wait "$freetype"
+    meson_lib harfbuzz --auto-features=disabled -Dfreetype=enabled -Dtests=disabled -Dutilities=disabled \
+        -Dsubset=disabled -Draster=disabled -Dvector=disabled -Dgpu=disabled &
+    local harfbuzz=$!
+    case $target in
+    Linux-*)
+        meson_lib fontconfig --auto-features=disabled -Dxml-backend=expat -Dcache-build=disabled \
+            -Dtests-external-fonts=disabled --sysconfdir=/etc --localstatedir=/var --datadir=/usr/share
+        system=(-Dfontconfig=enabled)
+        ;;
+    esac
+    wait "$harfbuzz"
+    meson_lib libass --auto-features=disabled -Dasm=enabled ${system[@]+"${system[@]}"} \
+        $([ "${target%%-*}" = Darwin ] && echo -Dcoretext=enabled)
+}
+
+# The two chains share nothing.
+video &
+one=$!
+text &
+two=$!
+wait "$one"
+wait "$two"
 
 # Blood refuses symlinks inside a package, so these are real copies.
 rm -rf "$vendor"
@@ -62,4 +113,4 @@ mkdir -p "$vendor/lib"
 cp -R "$prefix/include" "$vendor/include"
 cp "$prefix"/lib/*.a "$vendor/lib/"
 echo "$stamp" >"$vendor/.stamp"
-echo "deps: ready in bleep/vendor/ffmpeg"
+echo "deps: ready in bleep/vendor/libs"

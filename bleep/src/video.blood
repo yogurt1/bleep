@@ -8,21 +8,33 @@ pub enum Order {
     Seek { ms: i64, gen: u32 },
     /// The terminal changed size.
     Resize { room: bleep.picture.Room, max_pixels: u64 },
-    /// Which embedded subtitles to read, -1 for none.
-    Subtitles { stream: i32 },
+    Subtitles { from: bleep.subs.Source },
 }
 
 pub enum Item {
-    /// `w` and `h` are the picture's own size, upright, before scaling.
-    Shot { gen: u32, ms: i64, w: u32, h: u32, picture: bleep.picture.Picture },
+    Shot { gen: u32, shot: Shot },
     Words { cue: bleep.subs.Cue },
     Ended { gen: u32 },
+}
+
+/// A picture ready for the terminal.
+pub struct Shot {
+    ms: i64,
+    len_ms: i64,
+    /// Its own size, upright, before scaling.
+    w: u32,
+    h: u32,
+    picture: bleep.picture.Picture,
+    /// Its subtitles are in it already.
+    drawn: bool,
+    /// The graphics chip decoded it.
+    gpu: bool,
 }
 
 pub struct Job {
     path: str,
     stream: i32,
-    subtitles: i32,
+    subtitles: bleep.subs.Source,
     room: bleep.picture.Room,
     max_pixels: u64,
     /// Animations start over instead of ending.
@@ -32,12 +44,15 @@ pub struct Job {
 /// Pictures this far behind the clock are dropped, but at least one per `SHOW_MS` gets through.
 const LATE_MS: i64 = 80
 const SHOW_MS: i64 = 400
+/// Styled subtitles cannot be read in a picture lower than this. Their words are shown instead.
+const STYLED_ROWS: u32 = 360
+
+const YEAR_NS: u64 = 31_536_000_000_000_000
 
 /// Where one run of the worker stands.
 struct State {
     room: bleep.picture.Room,
     max_pixels: u64,
-    subtitles: i32,
     gen: u32,
     /// Pictures that end before this are decoded but not shown.
     target: i64,
@@ -63,38 +78,29 @@ pub fn run(job: Job, orders: std.sync.Channel<Order>, items: std.sync.Channel<It
     defer bleep.av.AvSys.frame_free(fr)
     let .Some(scaler) = bleep.av.AvSys.scaler() else { return }
     defer bleep.av.AvSys.scaler_free(scaler)
-    let words: Option<bleep.av.Decoder> = if job.subtitles >= 0 { bleep.av.AvSys.decoder(f, job.subtitles) } else { .None }
-    defer { if words is .Some(w) { bleep.av.AvSys.decoder_free(w) } }
-    bleep.av.AvSys.keep(f, job.stream, job.subtitles)
+    let words = Words { stream: -1, kind: .Text, decoder: .None, painter: .None }
+    words.switch(f, job.stream, job.subtitles)
+    defer words.free()
 
-    let st = State { room: job.room, max_pixels: job.max_pixels, subtitles: job.subtitles, gen: 0, target: 0, lap: 0, end: 0, sent: std.i64.MIN, ended: false }
+    let st = State { room: job.room, max_pixels: job.max_pixels, gen: 0, target: 0, lap: 0, end: 0, sent: std.i64.MIN, ended: false }
     while true {
         let seek: Option<i64> = .None
         loop {
             // With nothing left to decode, wait here for the next order.
-            let order = if st.ended && seek is .None {
-                orders.recv() catch { _ => { return } }
-            } else {
-                match orders.try_recv() {
-                    .Ok(o) => o
-                    .Err(.Empty) => break
-                    .Err(.Closed) => return
-                }
-            }
-            match move order {
-                .Seek { ms, gen } => { seek = .Some(ms); st.gen = gen; st.ended = false }
-                .Resize { room, max_pixels } => { st.room = room; st.max_pixels = max_pixels }
-                .Subtitles { stream } => {
-                    if words is .Some(w) { bleep.av.AvSys.decoder_free(w) }
-                    words = if stream >= 0 { bleep.av.AvSys.decoder(f, stream) } else { .None }
-                    st.subtitles = stream
-                    bleep.av.AvSys.keep(f, job.stream, stream)
-                }
+            let patience: u64 = if st.ended && seek is .None { YEAR_NS } else { 0 }
+            let waiting = orders.recv_timeout(patience)
+            match move waiting {
+                .Ok(.Seek { ms, gen }) => { seek = .Some(ms); st.gen = gen; st.ended = false }
+                .Ok(.Resize { room, max_pixels }) => { st.room = room; st.max_pixels = max_pixels }
+                .Ok(.Subtitles { from }) => words.switch(f, job.stream, from)
+                .Err(.Timeout) => break
+                .Err(.Closed) => return
             }
         }
         if seek is .Some(ms) {
             let _ = bleep.av.AvSys.seek(f, ms)
             bleep.av.AvSys.decoder_flush(d)
+            words.flush()
             st.target = ms
             st.lap = 0
             st.end = 0
@@ -113,12 +119,12 @@ pub fn run(job: Job, orders: std.sync.Channel<Order>, items: std.sync.Channel<It
                 if st.end <= st.target { continue }
                 let late = now_ms.load(.Relaxed) > ms + LATE_MS && st.sent != std.i64.MIN && ms < st.sent + SHOW_MS
                 if late { continue }
-                let .Some(shot) = render(scaler, fr, st, ms) else { continue }
+                let .Some(shot) = render(scaler, fr, st, words, ms) else { continue }
                 st.sent = ms
-                if items.send(move shot) is .Err(_) { return }
+                if items.send(.Shot { gen: st.gen, shot }) is .Err(_) { return }
             }
-        } else if from == st.subtitles && words is .Some(w) {
-            if bleep.subs.read(f, w, p) is .Some(c) { let _ = items.send(.Words { cue: c }) }
+        } else if from == words.stream && words.decoder is .Some(w) {
+            if bleep.subs.read(f, w, p, words.kind, words.painter) is .Some(c) { let _ = items.send(.Words { cue: c }) }
         }
         bleep.av.AvSys.packet_unref(p)
 
@@ -139,8 +145,39 @@ pub fn run(job: Job, orders: std.sync.Channel<Order>, items: std.sync.Channel<It
     }
 }
 
-/// Scales the decoded frame for the terminal and turns it upright.
-priv fn render(scaler: bleep.av.Scaler, fr: bleep.av.Frame, st: State, ms: i64) -> Option<Item>
+/// The subtitles in use. Those of another file are all in the painter from the start.
+struct Words { stream: i32, kind: bleep.subs.Kind, decoder: Option<bleep.av.Decoder>, painter: Option<bleep.av.Painter> }
+
+fn Words.switch(mut w: Words, f: bleep.av.Format, video: i32, to: bleep.subs.Source) needs { bleep.av.AvSys, std.mem.Arena } {
+    w.free()
+    w.kind = to.kind
+    if to.path == "" && to.stream >= 0 {
+        w.stream = to.stream
+        w.decoder = bleep.av.AvSys.decoder(f, to.stream)
+        if to.kind != .Text { w.painter = bleep.av.AvSys.painter(f, to.stream) }
+    } else if to.kind != .Text {
+        w.painter = bleep.subs.load(to, true).painter
+    }
+    bleep.av.AvSys.keep(f, video, w.stream)
+}
+
+fn Words.flush(w: Words) needs { bleep.av.AvSys } {
+    if w.decoder is .Some(d) {
+        bleep.av.AvSys.decoder_flush(d)
+        if w.painter is .Some(p) { bleep.av.AvSys.painter_flush(p) }
+    }
+}
+
+fn Words.free(mut w: Words) needs { bleep.av.AvSys } {
+    if w.decoder is .Some(d) { bleep.av.AvSys.decoder_free(d) }
+    if w.painter is .Some(p) { bleep.av.AvSys.painter_free(p) }
+    w.stream = -1
+    w.decoder = .None
+    w.painter = .None
+}
+
+/// Scales the decoded frame for the terminal, turns it upright and draws its subtitles.
+priv fn render(scaler: bleep.av.Scaler, fr: bleep.av.Frame, st: State, words: Words, ms: i64) -> Option<Shot>
     needs { bleep.av.AvSys }
 {
     let size = bleep.av.AvSys.frame_size(fr)
@@ -157,5 +194,10 @@ priv fn render(scaler: bleep.av.Scaler, fr: bleep.av.Frame, st: State, ms: i64) 
     let pixels: Vec<u8> = Vec.filled<u8>(len, 0)
     if bleep.av.AvSys.scale(scaler, fr, sw, sh, 3, mut pixels.slice_mut(0, len)) != 0 { return .None }
     let picture = bleep.picture.turned(bleep.picture.Picture { w: sw, h: sh, bpp: 3, pixels }, turns)
-    .Some(.Shot { gen: st.gen, ms, w, h, picture })
+    let drawn = words.painter is .Some(_) && words.kind == .Styled && picture.h >= STYLED_ROWS
+    if words.painter is .Some(p) && (drawn || words.kind == .Pictures) {
+        let all = picture.pixels.len()
+        bleep.av.AvSys.painter_draw(p, fr, ms - st.lap, picture.w, picture.h, mut picture.pixels.slice_mut(0, all))
+    }
+    .Some(Shot { ms, len_ms: st.end - ms, w, h, picture, drawn, gpu: bleep.av.AvSys.frame_is_gpu(fr) != 0 })
 }

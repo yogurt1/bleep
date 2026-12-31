@@ -1,0 +1,18 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+/// Shared memory, the quickest way to hand a picture to a terminal on the same machine.
+namespace bleep.shm
+
+/// Explained in `c/shm.c`.
+shareable extern service ShmSys {
+    fn save(name: std.ffi.CStr, bytes: [u8]) -> i32 = "bleep_shm_save";
+    fn remove(name: std.ffi.CStr) = "bleep_shm_remove";
+    fn pid() -> i32 = "bleep_shm_pid";
+}
+
+pub fn save(name: str, bytes: [u8]) -> bool needs { ShmSys, std.mem.Arena } {
+    ShmSys.save(std.ffi.CStr.from_str(name) ?? { return false }, bytes) == 0
+}
+
+pub fn remove(name: str) needs { ShmSys, std.mem.Arena } {
+    ShmSys.remove(std.ffi.CStr.from_str(name) ?? { return })
+}

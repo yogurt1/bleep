@@ -1,0 +1,113 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+/// Keeps pictures from piling up on their way to the terminal, and finds the largest size it
+/// takes in time. The terminal answers every picture; how long that takes says how busy the way
+/// is. Pure arithmetic over nanoseconds.
+namespace bleep.flow
+
+const SECOND: u64 = 1_000_000_000
+pub const UNKNOWN: u64 = std.u64.MAX
+/// Percent of the time between two pictures that one may take. Above the first they are made
+/// smaller, below the last larger ones are tried, and a change aims between them.
+const BUSY: u64 = 95
+const GOAL: u64 = 75
+const IDLE: u64 = 50
+/// Answers it takes to judge a size, and which of them, the quickest first, is believed: an answer
+/// is often held up by something else, and never early.
+const SAMPLES: u64 = 8
+const BELIEVED: u64 = 2
+
+/// A picture without an answer.
+@derive(Copy)
+struct Sent {
+    at: u64,
+    pixels: u64,
+    /// How long it took to make and to hand over. A slow way without buffers shows here.
+    work: u64,
+}
+
+pub struct Flow {
+    /// Pixels a picture may have now, and the limits for that.
+    pixels: u64,
+    least: u64,
+    most: u64,
+    /// The quickest answer so far: how long one takes when there is nothing to carry.
+    trip_ns: u64,
+    /// Oldest first.
+    sent: Vec<Sent>,
+    /// When the way was last known to become free.
+    free_at: u64,
+    /// Some terminals never answer.
+    heard: bool,
+    silent: bool,
+    /// What the last pictures took, percent of the time between two.
+    took: Vec<u64>,
+    since: u64,
+    /// A size that was too much, not tried again before `retry_at`.
+    ceiling: u64,
+    retry_at: u64,
+    wait: u64,
+}
+
+/// `trip_ns` is how long an answer took, `UNKNOWN` when there was none yet.
+pub fn Flow.new(pixels: u64, least: u64, most: u64, trip_ns: u64, now: u64) -> Flow {
+    Flow {
+        pixels: std.num.clamp(pixels, least, most), least, most, trip_ns, sent: [], free_at: 0, heard: false, silent: false,
+        took: [], since: now, ceiling: std.u64.MAX, retry_at: 0, wait: 10 * SECOND,
+    }
+}
+
+/// Whether one more picture may go out. `every` is the time between two pictures.
+pub fn Flow.ready(mut f: Flow, now: u64, every: u64) -> bool {
+    if f.silent || f.sent.len() < 2 { return true }
+    let age = now - std.num.min(f.sent[0].at, now)
+    if !f.heard && age > 2 * SECOND { f.silent = true }
+    // An answer that is this late was lost.
+    if age > 5 * SECOND { f.sent.clear() }
+    f.silent || f.sent.len() == 0 || (f.sent.len() < 16 && age < std.num.min(f.trip_ns, SECOND / 2) + 2 * every)
+}
+
+/// A picture was made since `began` and written from `at` to `now`.
+pub fn Flow.wrote(mut f: Flow, began: u64, at: u64, now: u64, pixels: u64) {
+    if !f.silent { f.sent.push(Sent { at, pixels, work: now - began }) }
+}
+
+/// The terminal has answered the oldest picture. The answer was read `now`, and `came` is the
+/// earliest it can have been there. True when `pixels` changed.
+pub fn Flow.answered(mut f: Flow, came: u64, now: u64, every: u64) -> bool {
+    f.heard = true
+    let one = f.sent.remove(0) ?? { return false }
+    f.trip_ns = std.num.min(f.trip_ns, now - std.num.min(one.at, now))
+    // It got on its way when it was sent, or when the one before had arrived.
+    let arrived = came - std.num.min(f.trip_ns, came)
+    let began = std.num.max(one.at, f.free_at)
+    f.free_at = std.num.max(arrived, f.free_at)
+    // Pictures of the size before may still be coming.
+    if one.pixels > f.pixels { return false }
+    let took = std.num.min(std.num.max(arrived - std.num.min(began, arrived), one.work) * 100 / std.num.max(every, 1), 1000)
+    f.took.push(took)
+    if f.took.len() < SAMPLES { return false }
+    if f.took.len() > SAMPLES { f.took.remove(0) ?? 0 }
+    let sorted = f.took.clone()
+    sorted.sort()
+    let load = sorted[BELIEVED]
+    if load > BUSY && f.pixels > f.least {
+        f.ceiling = f.pixels
+        f.retry_at = now + f.wait
+        f.wait = std.num.min(f.wait * 2, 300 * SECOND)
+        f.change(f.pixels * GOAL / load, now)
+        return true
+    }
+    let next = std.num.min(f.pixels * 3 / 2, f.most)
+    if load < IDLE && next > f.pixels && now - f.since > SECOND && (next < f.ceiling || now > f.retry_at) {
+        if now > f.retry_at { f.ceiling = std.u64.MAX }
+        f.change(next, now)
+        return true
+    }
+    false
+}
+
+fn Flow.change(mut f: Flow, pixels: u64, now: u64) {
+    f.pixels = std.num.clamp(pixels, f.least, f.most)
+    f.took.clear()
+    f.since = now
+}

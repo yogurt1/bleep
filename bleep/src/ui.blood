@@ -14,13 +14,27 @@ pub struct Scene {
     speed: u32,
     volume: u32,
     muted: bool,
+    /// The sound track in use, empty when there is no choice.
+    sound: str,
     /// The subtitle track in use, empty for none.
     subtitles: str,
     /// Subtitle lines to show now.
     lines: Vec<Vec<bleep.subs.Span>>,
     zoom: u32,
-    help: bool,
+    help: bleep.keys.Help,
+    /// The start of a command that needs more keys.
+    pending: str,
+    /// Takes the last row over while it is open.
+    command: Option<Command>,
+    /// Shown in the last row until the next key.
+    message: str,
+    is_error: bool,
+    /// Rows of the panel about the file, empty when it is closed.
+    about: Vec<(str, str)>,
 }
+
+/// The command line. `cursor` counts characters.
+pub struct Command { text: str, cursor: u64, hint: str }
 
 /// Rows below the picture.
 pub fn footer(mode: bleep.keys.Mode) -> u32 {
@@ -34,7 +48,9 @@ pub fn footer(mode: bleep.keys.Mode) -> u32 {
 const PLAIN: terminal.Style = terminal.Style { fg: .Default, bg: .Default, attr: terminal.ATTR_NONE }
 const PANEL: terminal.Style = terminal.Style { fg: .Rgb { r: 235, g: 235, b: 235 }, bg: .Rgb { r: 24, g: 24, b: 28 }, attr: terminal.ATTR_NONE }
 
+const CURSOR: terminal.Style = terminal.Style { fg: .Default, bg: .Default, attr: terminal.ATTR_REVERSE }
 const DIM: terminal.Style = terminal.Style { fg: .Default, bg: .Default, attr: terminal.ATTR_DIM }
+const WRONG: terminal.Style = terminal.Style { fg: .Rgb { r: 255, g: 110, b: 110 }, bg: .Default, attr: terminal.ATTR_NONE }
 const BOLD: terminal.Style = terminal.Style { fg: .Default, bg: .Default, attr: terminal.ATTR_BOLD }
 
 pub fn paint(mut g: terminal.Grid, s: Scene) {
@@ -62,7 +78,47 @@ pub fn paint(mut g: terminal.Grid, s: Scene) {
             paint_status(mut g, s, last)
         }
     }
-    if s.help { paint_help(mut g, if s.mode == .Still { bleep.keys.PICTURE_HELP[0..5] } else { bleep.keys.HELP[0..12] }) }
+    if s.command is .Some(c) { paint_command(mut g, c, last) }
+    else if s.message != "" {
+        clear_row(mut g, last)
+        let _ = terminal.put_str_fit(mut g, 1, last, cols - 2, s.message, if s.is_error { WRONG } else { PLAIN }, .Right)
+    }
+    let rows_of: Vec<(str, str)> = []
+    match s.help {
+        .Off => for (k, v) in s.about { rows_of.push((k.clone(), v.clone())) }
+        .Keys => if s.mode == .Still { for (k, v) in bleep.keys.PICTURE_HELP { rows_of.push((k.clone(), v.clone())) } }
+            else { for (k, v) in bleep.keys.HELP { rows_of.push((k.clone(), v.clone())) } }
+        .Commands => for c in bleep.command.COMMANDS {
+            if bleep.command.fits(c, s.mode) { rows_of.push((":${c.name}", if c.takes == "" { c.does.clone() } else { "${c.does}: ${c.takes}" })) }
+        }
+    }
+    if rows_of.len() > 0 { paint_panel(mut g, rows_of) }
+}
+
+priv fn clear_row(mut g: terminal.Grid, row: u64) {
+    for x in 0..g.cols { terminal.put_grapheme(mut g, x, row, " ", PLAIN) }
+}
+
+/// `:text` with a block for the cursor. A long line scrolls so that the cursor stays in sight.
+priv fn paint_command(mut g: terminal.Grid, c: Command, row: u64) {
+    clear_row(mut g, row)
+    let room = g.cols - 3
+    let from = if c.cursor >= room { c.cursor - room + 1 } else { 0 }
+    let x = terminal.put_str(mut g, 0, row, ":", PLAIN)
+    let at: u64 = 0
+    for ch in c.text.chars() {
+        if at >= from && x + 1 < g.cols {
+            x = terminal.put_str(mut g, x, row, terminal.sanitize(std.text.from_scalar(ch)), if at == c.cursor { CURSOR } else { PLAIN })
+        }
+        at += 1
+    }
+    // The hint goes on from the cursor, whose block shows its first letter.
+    let hint = if c.cursor >= at { c.hint.clone() } else { "" }
+    if c.cursor >= at && x < g.cols {
+        let first = if hint == "" || hint.byte(0) >= 128 { " " } else { hint[0..1].clone() }
+        x = terminal.put_str(mut g, x, row, first, CURSOR)
+        if hint.len() > 1 && hint.byte(0) < 128 && x + 1 < g.cols { let _ = terminal.put_str_clipped(mut g, x, row, g.cols - x, hint[1..hint.len()], DIM) }
+    }
 }
 
 priv fn centred(mut g: terminal.Grid, text: str, row: u64, style: terminal.Style) {
@@ -90,9 +146,12 @@ priv fn paint_status(mut g: terminal.Grid, s: Scene, row: u64) {
     let sound = if s.muted { "muted" } else { "vol ${s.volume} %" }
     let state = if s.paused { "paused" } else { "playing" }
     let text = "$state  ${speed_text(s.speed)}  $sound"
+    if s.sound != "" { text = "$text  audio: ${s.sound}" }
     if s.mode == .Video && s.subtitles != "" { text = "$text  subs: ${s.subtitles}" }
     let end = terminal.put_str_fit(mut g, 1, row, g.cols - 2, text, DIM, .Right)
-    if s.mode == .Video && end + 6 < g.cols {
+    if s.pending != "" && end + s.pending.len() + 3 < g.cols {
+        let _ = terminal.put_str(mut g, g.cols - 1 - s.pending.str_width(), row, s.pending, BOLD)
+    } else if s.mode == .Video && end + 6 < g.cols {
         let room = g.cols - end - 3
         let name = ui.tokens.fit(s.title, room, .Middle)
         let _ = terminal.put_str(mut g, g.cols - 1 - name.str_width(), row, name, DIM)
@@ -122,16 +181,23 @@ priv fn paint_lines(mut g: terminal.Grid, lines: Vec<Vec<bleep.subs.Span>>, bott
     }
 }
 
-priv fn paint_help(mut g: terminal.Grid, lines: [(str, str)]) {
-    let w = std.num.min(36, g.cols)
-    let h = std.num.min(lines.len + 2, g.rows)
+/// A box in the middle with a name and its meaning in each row.
+priv fn paint_panel(mut g: terminal.Grid, lines: Vec<(str, str)>) {
+    let left: u64 = 0
+    let right: u64 = 0
+    for (k, v) in lines {
+        left = std.num.max(left, k.str_width())
+        right = std.num.max(right, v.str_width())
+    }
+    let w = std.num.min(left + right + 6, g.cols)
+    let h = std.num.min(lines.len() + 2, g.rows)
     let x = (g.cols - w) / 2
     let y = (g.rows - h) / 2
     let area = ui.tokens.Area { x: x.to_u16(), y: y.to_u16(), w: w.to_u16(), h: h.to_u16() }
     terminal.fill_rect(mut g, area, std.text.Char(32), PANEL)
-    for i in 0..std.num.min(lines.len, h - std.num.min(h, 2)) {
-        let _ = terminal.put_str_clipped(mut g, x + 2, y + 1 + i, w - 2, lines[i].0, terminal.Style { attr: terminal.ATTR_BOLD, ..PANEL })
-        if w > 14 { let _ = terminal.put_str_clipped(mut g, x + 12, y + 1 + i, w - 13, lines[i].1, PANEL) }
+    for i in 0..std.num.min(lines.len(), h - std.num.min(h, 2)) {
+        let _ = terminal.put_str_clipped(mut g, x + 2, y + 1 + i, w - std.num.min(w, 3), lines[i].0, terminal.Style { attr: terminal.ATTR_BOLD, ..PANEL })
+        if w > left + 6 { let _ = terminal.put_str_clipped(mut g, x + left + 4, y + 1 + i, w - left - 5, lines[i].1, PANEL) }
     }
 }
 

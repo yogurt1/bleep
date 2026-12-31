@@ -1,0 +1,158 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+/// Runs the finished player in an emulated terminal, presses keys and reads the screen.
+/// `mise run e2e` builds the player and passes its path. Exits 1 when a script fails.
+namespace e2e
+
+const ROWS: u64 = 30
+const COLS: u64 = 100
+const PATIENCE_NS: u64 = 10_000_000_000
+
+/// How the emulated terminal takes pictures.
+@derive(Copy, std.Eq, std.Show)
+enum Way {
+    /// It has no graphics.
+    Blocks,
+    /// In the text itself, as over SSH.
+    Text,
+    Files,
+}
+
+enum Step {
+    Press(str),
+    /// Waits until this is on the screen.
+    Sees(str),
+    /// Waits until it is not.
+    Loses(str),
+    /// Waits until at least so many pictures were shown.
+    Shown(u64),
+    /// Waits until the player is gone.
+    Leaves,
+}
+
+struct Script { name: str, file: str, way: Way, steps: Vec<Step> }
+
+fn scripts() -> Vec<Script> {
+    [
+        Script { name: "a film plays to its end and starts again", file: "av1.mkv", way: .Files, steps: [
+            .Sees("av1.mkv"), .Shown(3), .Sees("paused"), .Sees("0:01 ━"), .Press(" "), .Sees("playing"), .Press("q"), .Leaves,
+        ] },
+        Script { name: "pictures arrive in the text", file: "av1.mkv", way: .Text, steps: [.Shown(3), .Press("ZZ"), .Leaves] },
+        Script { name: "a terminal without graphics gets blocks", file: "av1.mkv", way: .Blocks, steps: [.Sees("▀▀▀▀"), .Press("q"), .Leaves] },
+        Script { name: "subtitles are chosen and shown", file: "av1.mkv", way: .Files, steps: [
+            .Press(":subtitles 1\r"), .Press(":seek 0\r"), .Sees("Hello bleep"), .Press("q"), .Leaves,
+        ] },
+        Script { name: "sound tracks, volume, speed and pause", file: "two.mka", way: .Files, steps: [
+            .Press(" "), .Sees("paused"), .Sees("audio: rus Dub"), .Press("a"), .Sees("audio: eng"),
+            .Press("m"), .Sees("muted"), .Press("m"), .Press("k"), .Loses("muted"), .Press(":volume 40\r"), .Sees("vol 40 %"),
+            .Press("]"), .Sees("1.25x"), .Press("="), .Sees(" 1x"), .Press("q"), .Leaves,
+        ] },
+        Script { name: "the command line", file: "two.mka", way: .Files, steps: [
+            .Press(":pau"), .Sees(":pau"), .Press("\t"), .Sees(":pause"), .Press("\r"), .Sees("paused"),
+            .Press(":nonsense\r"), .Sees("not a command: nonsense"), .Press(":q\r"), .Leaves,
+        ] },
+        Script { name: "panels open and close", file: "two.mka", way: .Files, steps: [
+            .Press(" ?"), .Sees("next sound track"), .Press("?"), .Loses("next sound track"), .Press("i"), .Sees("two.mka"), .Press("q"), .Leaves,
+        ] },
+        Script { name: "a song shows its cover and tags", file: "cover.mp3", way: .Files, steps: [.Shown(1), .Sees("Tone"), .Sees("bleep"), .Press("q"), .Leaves] },
+        Script { name: "a photo is zoomed", file: "photo.jpg", way: .Files, steps: [
+            .Shown(1), .Sees("photo.jpg"), .Press("+"), .Sees("%"), .Shown(2), .Press("q"), .Leaves,
+        ] },
+        Script { name: "what cannot be played is refused", file: "absent.mkv", way: .Files, steps: [.Sees("cannot read"), .Leaves] },
+    ]
+}
+
+/// One player and the terminal around it.
+struct Window { child: pty.Pty, term: vt.Terminal, way: Way, shown: u64, eof: bool }
+
+/// Passes on what the player writes for a moment, and the terminal's answers back.
+fn Window.follow(mut w: Window) needs { pty.PtySys, std.os.Libc, std.sys.Fs } {
+    let got = std.bytes.Bytes.new()
+    let _ = w.child.read_within(mut got, std.time.millis(20)) catch { _ => 0u64 }
+    w.eof = w.child.is_eof()
+    let all: [u8] = got.view_of()
+    let at: u64 = 0
+    while at < all.len {
+        let before = w.term.kitty_revision()
+        let step = w.term.feed_until_kitty_transfer(all[at..all.len])
+        at += step.consumed
+        if step.request is .Some(r) { w.term.complete_kitty_transfer(w.fetch(r)) }
+        if w.term.kitty_revision() != before && w.term.kitty_image_count() > 0 { w.shown += 1 }
+    }
+    let events: Vec<vt.Event> = []
+    w.term.drain_events(mut events)
+    for e in events {
+        if e is .Reply(b) && (w.way != .Blocks || b.view_of()[1] != 0x5F) { w.child.write_all(b.view_of()) catch { _ => {} } }
+    }
+}
+
+fn Window.fetch(w: Window, r: vt.KittyTransferRequest) -> std.Result<Vec<u8>, vt.KittyTransferError> needs { std.sys.Fs } {
+    if w.way != .Files || r.medium != .TempFile { return .Err(.Unsupported) }
+    let bytes = std.sys.Fs.read(r.path) catch { _ => { return .Err(.NotFound) } }
+    std.sys.Fs.remove(r.path) catch { _ => {} }
+    .Ok(bytes)
+}
+
+fn Window.has(w: Window, text: str) -> bool {
+    for row in 0..ROWS { if std.text.contains(w.term.row_text(row), text) { return true } }
+    false
+}
+
+/// Whether `s` has happened.
+fn Window.does(mut w: Window, s: Step) -> bool needs { pty.PtySys, std.os.Libc } {
+    match s {
+        .Press(keys) => { w.child.write_all(std.bytes.of_str(keys).view_of()) catch { _ => {} }; true }
+        .Sees(text) => w.has(text)
+        .Loses(text) => !w.has(text)
+        .Shown(n) => w.shown >= n
+        .Leaves => w.eof
+    }
+}
+
+/// Whether the player did everything the script says.
+fn play(s: Script, player: str, files: str) -> bool
+    needs { pty.PtySys, std.os.Libc, std.sys.Fs, std.sys.Stdio, std.sys.Clock } fails { std.sys.IoError }
+{
+    let set: Vec<(str, str)> = [("TERM", "xterm-256color"), ("COLORTERM", "truecolor")]
+    let unset: Vec<str> = ["TERM_PROGRAM", "SSH_CONNECTION", "SSH_CLIENT", "SSH_TTY", "TMUX", "KITTY_WINDOW_ID", "KITTY_PID", "GHOSTTY_RESOURCES_DIR", "WEZTERM_PANE"]
+    let size = pty.WinSize { rows: ROWS.to_u16(), cols: COLS.to_u16(), xpixel: COLS.to_u16() * 10, ypixel: ROWS.to_u16() * 20 }
+    let term = vt.Terminal.new(ROWS, COLS)
+    term.resize_with_pixels(vt.GridSize { rows: ROWS, cols: COLS }, .Some(vt.PixelSize { width: 1000, height: 600 }))
+    let args: Vec<str> = [std.path.join(files, s.file)]
+    let child = pty.Pty.spawn(player, args.view_of(), pty.SpawnOptions { env: .Overlay { set, unset }, size })?
+    let w = Window { child, term, way: s.way, shown: 0, eof: false }
+    let ok = true
+    let at: u64 = 0
+    for step in s.steps {
+        at += 1
+        let until = std.sys.Clock.now() + PATIENCE_NS
+        while !w.does(step) {
+            w.follow()
+            if std.sys.Clock.now() > until { ok = false; break }
+        }
+        if !ok {
+            std.sys.Stdio.eprintln("FAIL ${s.name}: step $at, ${w.shown} pictures. The screen:")
+            for row in 0..ROWS { std.sys.Stdio.eprintln("  |${w.term.row_text(row)}") }
+            break
+        }
+    }
+    let Window { child: rest, .. } = move w
+    let _ = pty.Pty.kill_and_close(move rest)
+    ok
+}
+
+fn run(args: [str]) -> u8 needs { pty.PtySys, std.os.Libc, std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
+    if args.len != 2 {
+        std.sys.Stdio.eprintln("usage: e2e PLAYER TESTDATA")
+        return 2
+    }
+    let bad: u8 = 0
+    for s in scripts() {
+        let ok = play(s, args[0], args[1]) catch { e => { std.sys.Stdio.eprintln("FAIL ${s.name}: cannot run the player"); false } }
+        if ok { std.sys.Stdio.eprintln("ok   ${s.name}") } else { bad = 1 }
+    }
+    bad
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.os.Libc, pty.PtySys } { run(std.os.args()) }
+}

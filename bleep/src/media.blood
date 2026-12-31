@@ -5,7 +5,43 @@ namespace bleep.media
 @derive(Copy, std.Eq, std.Show)
 pub enum Fault { Unreadable, Empty }
 
-pub fn read(path: str) -> bleep.player.Media needs { bleep.av.AvSys, std.sys.Fs, std.mem.Arena } fails { Fault } {
+pub struct Track { name: str, from: bleep.subs.Source }
+
+pub struct Sound { name: str, codec: str, stream: i32 }
+
+/// What to play. `video` is -1 when there is none.
+pub struct Media {
+    path: str,
+    title: str,
+    artist: str,
+    album: str,
+    duration_ms: Option<i64>,
+    mode: bleep.keys.Mode,
+    video: i32,
+    video_codec: str,
+    sounds: Vec<Sound>,
+    /// Index of the sound track to start with.
+    sound: u64,
+    /// The photo itself, or an album cover.
+    still: Option<image.Image>,
+    tracks: Vec<Track>,
+    /// Index of the subtitles to start with, -1 for none.
+    track: i64,
+}
+
+pub fn read(path: str) -> Media needs { bleep.av.AvSys, std.sys.Fs, std.mem.Arena } fails { Fault } {
+    let name = clean(std.path.file_name(path) ?? path.clone())
+    let out = Media {
+        path: path.clone(), title: name, artist: "", album: "", duration_ms: .None, mode: .Still, video: -1, video_codec: "",
+        sounds: [], sound: 0, still: .None, tracks: [], track: -1,
+    }
+    if std.text.lower(std.path.extension(path) ?? "") == "svg" {
+        let data = std.sys.Fs.read(path) catch { _ => { fail Fault.Unreadable } }
+        out.still = bleep.still.drawing(data.view_of())
+        if out.still is .None { fail Fault.Empty }
+        out.video_codec = "svg"
+        return out
+    }
     let f = bleep.av.open(path) catch { _ => { fail Fault.Unreadable } }
     defer bleep.av.AvSys.close(f)
     let info = bleep.av.describe(f)
@@ -14,49 +50,66 @@ pub fn read(path: str) -> bleep.player.Media needs { bleep.av.AvSys, std.sys.Fs,
     let cover = info.pick(.Cover) ?? -1
     if video < 0 && audio < 0 && cover < 0 { fail Fault.Empty }
 
-    let still: Option<image.Image> = .None
-    let mode: bleep.keys.Mode = .Video
+    out.mode = .Video
+    out.video = video
+    out.video_codec = codec_of(info, if video < 0 { cover } else { video })
     if video < 0 {
-        mode = if audio >= 0 { .Audio } else { .Still }
-        if cover >= 0 { still = bleep.still.cover(f, cover) }
+        out.mode = if audio >= 0 { .Audio } else { .Still }
+        if cover >= 0 { out.still = bleep.still.cover(f, cover) }
+        if out.still is .None && bleep.still.cover_beside(path) is .Some(file) { out.still = bleep.still.load(file) }
     } else if audio < 0 {
-        let look = bleep.still.first(f, video)
-        if look.pictures < 2 {
-            mode = .Still
-            still = look.image
-        } else if loops(info, video) { mode = .Animation }
-    }
-    if mode == .Still && still is .None { fail Fault.Empty }
-
-    let tracks: Vec<bleep.player.Track> = []
-    let track: i64 = -1
-    if mode == .Video {
-        for s in info.streams {
-            if s.kind != .Subtitle || !bleep.subs.is_text(s.codec) { continue }
-            if s.is_default && track < 0 { track = tracks.len().to_i64() }
-            tracks.push(bleep.player.Track { name: track_name(s, tracks.len() + 1), stream: s.index, path: "" })
+        out.still = bleep.still.tiled(f)
+        if out.still is .Some(_) {
+            out.mode = .Still
+        } else {
+            let look = bleep.still.first(f, video)
+            if look.pictures < 2 {
+                out.mode = .Still
+                out.still = look.image
+            } else if loops(out.video_codec) { out.mode = .Animation }
         }
-        let files = bleep.subs.beside(path)
-        if track < 0 && files.len() > 0 { track = tracks.len().to_i64() }
-        for file in files { tracks.push(bleep.player.Track { name: clean(std.path.file_name(file) ?? file.clone()), stream: -1, path: file.clone() }) }
     }
-    bleep.player.Media {
-        path: path.clone(),
-        title: clean(if info.title == "" { std.path.file_name(path) ?? path.clone() } else { info.title.clone() }),
-        artist: clean(info.artist),
-        album: clean(info.album),
-        duration_ms: info.duration_ms,
-        mode,
-        video,
-        audio,
-        still,
-        tracks,
-        track,
+    if out.mode == .Still && out.still is .None { fail Fault.Empty }
+
+    for s in info.streams {
+        if s.kind != .Audio { continue }
+        if s.index == audio { out.sound = out.sounds.len() }
+        out.sounds.push(Sound { name: track_name(s, out.sounds.len() + 1), codec: s.codec.clone(), stream: s.index })
     }
+    if out.mode == .Video { find_subtitles(mut out, info) }
+    if info.title != "" { out.title = clean(info.title) }
+    out.artist = clean(info.artist)
+    out.album = clean(info.album)
+    out.duration_ms = info.duration_ms
+    out
 }
 
 /// Files must not be able to send commands to the terminal through their names and tags.
 fn clean(s: str) -> str { terminal.sanitize(s) }
+
+/// Those in the film, then those in files next to it.
+priv fn find_subtitles(mut out: Media, info: bleep.av.Info) needs { bleep.av.AvSys, std.sys.Fs, std.mem.Arena } {
+    for s in info.streams {
+        let .Some(kind) = bleep.subs.kind_of(if s.kind == .Subtitle { s.codec } else { "" }) else { continue }
+        if s.is_default && out.track < 0 { out.track = out.tracks.len().to_i64() }
+        out.tracks.push(Track { name: track_name(s, out.tracks.len() + 1), from: bleep.subs.Source { path: "", stream: s.index, kind } })
+    }
+    let files = bleep.subs.beside(out.path)
+    if out.track < 0 && files.len() > 0 { out.track = out.tracks.len().to_i64() }
+    for file in files {
+        let name = clean(std.path.file_name(file) ?? file.clone())
+        let f = bleep.av.open(file) ?? { continue }
+        let inside = bleep.av.describe(f)
+        bleep.av.AvSys.close(f)
+        // DVD subtitles keep all languages in one file.
+        for s in inside.streams {
+            let .Some(kind) = bleep.subs.kind_of(s.codec) else { continue }
+            let full = if inside.streams.len() > 1 { "$name ${track_name(s, s.index.to_u64() + 1)}" } else { name.clone() }
+            out.tracks.push(Track { name: full, from: bleep.subs.Source { path: file.clone(), stream: s.index, kind } })
+        }
+    }
+    if out.track >= out.tracks.len().to_i64() { out.track = -1 }
+}
 
 /// `ru Forced`, `ru`, `Forced`, or the track's number.
 priv fn track_name(s: bleep.av.Stream, number: u64) -> str {
@@ -64,15 +117,15 @@ priv fn track_name(s: bleep.av.Stream, number: u64) -> str {
     if name == "" { "$number" } else { name }
 }
 
+priv fn codec_of(info: bleep.av.Info, stream: i32) -> str {
+    for s in info.streams { if s.index == stream { return s.codec.clone() } }
+    ""
+}
+
 /// Formats made to go round and round.
-priv fn loops(info: bleep.av.Info, video: i32) -> bool {
-    for s in info.streams {
-        if s.index == video {
-            return match s.codec {
-                "gif" | "apng" | "webp" | "webp_anim" | "awebp" => true
-                _ => false
-            }
-        }
+priv fn loops(codec: str) -> bool {
+    match codec {
+        "gif" | "apng" | "webp" | "webp_anim" | "awebp" => true
+        _ => false
     }
-    false
 }

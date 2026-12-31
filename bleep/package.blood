@@ -7,16 +7,21 @@ Package {
         Dep { name: "terminal", source: .Blood, caps: [.Env], allow_ffi: true }
         Dep { name: "ui.tokens", source: .Blood, caps: [] }
         Dep { name: "image", source: .Blood, caps: [] }
+        Dep { name: "svg", source: .Blood, caps: [] }
     ]
     test_deps: [Dep { name: "vt", source: .Blood }]
     ffi: Ffi {
-        symbols: ["av_*", "avcodec_*", "avformat_*", "avfilter_*", "bleep_av_*", "bleep_audio_*"]
+        symbols: ["av_*", "avcodec_*", "avformat_*", "avfilter_*", "bleep_*"]
         common: Link {
-            c_sources: ["c/av.c", "c/audio.c"]
-            include_dirs: ["vendor/ffmpeg/include", "vendor/miniaudio"]
-            lib_dirs: ["vendor/ffmpeg/lib"]
-            libs: ["avfilter", "avformat", "avcodec", "swscale", "swresample", "avutil", "dav1d", "z"]
+            c_sources: ["c/av.c", "c/audio.c", "c/shm.c", "c/subs.c"]
+            include_dirs: ["vendor/libs/include", "vendor/miniaudio"]
+            lib_dirs: ["vendor/libs/lib"]
+            libs: ["avfilter", "avformat", "avcodec", "swscale", "swresample", "avutil", "dav1d", "ass", "harfbuzz", "freetype", "fribidi", "z"]
         }
-        linux: Link { libs: ["m", "dl", "pthread"] }
+        macos: Link {
+            libs: ["iconv"]
+            frameworks: ["CoreFoundation", "CoreGraphics", "CoreMedia", "CoreText", "CoreVideo", "VideoToolbox"]
+        }
+        linux: Link { libs: ["fontconfig", "expat", "m", "dl", "pthread", "rt"] }
     }
 }

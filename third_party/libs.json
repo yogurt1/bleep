@@ -8,5 +8,31 @@
     "repo": "https://github.com/FFmpeg/FFmpeg.git",
     "tag": "n9.1",
     "commit": "74e4393595cf2b5857f0da925c4e0dd74ea306e5"
+  },
+  "fontconfig": {
+    "repo": "https://gitlab.freedesktop.org/fontconfig/fontconfig.git",
+    "tag": "2.19.0",
+    "commit": "bf88a6f08347bb60d08c13d4d445d5191f8b87fb",
+    "only": "Linux"
+  },
+  "freetype": {
+    "repo": "https://github.com/freetype/freetype.git",
+    "tag": "VER-2-15-0",
+    "commit": "37515cf56ba3349656049edbed89ffc6f6466f2d"
+  },
+  "fribidi": {
+    "repo": "https://github.com/fribidi/fribidi.git",
+    "tag": "v1.0.18",
+    "commit": "15393e4937aa95bcf865d92143735746aeb654fa"
+  },
+  "harfbuzz": {
+    "repo": "https://github.com/harfbuzz/harfbuzz.git",
+    "tag": "15.2.0",
+    "commit": "ed51d202cfd0c29372d3ee056eb0dc715688a410"
+  },
+  "libass": {
+    "repo": "https://github.com/libass/libass.git",
+    "tag": "0.17.5",
+    "commit": "4a05d8127f525943ebf45fdc6497c9e665947f0d"
   }
 }

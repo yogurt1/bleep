@@ -10,4 +10,6 @@
 # Downloaded and built by `mise run deps`
 /third_party/*
 !/third_party/libs.json
-/bleep/vendor/ffmpeg/
+/bleep/vendor/libs/
+# The film in full quality, docs/promo.mp4 is the small one
+/video/*.mp4

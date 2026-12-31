@@ -31,6 +31,94 @@ pub fn first(f: bleep.av.Format, stream: i32) -> First needs { bleep.av.AvSys } 
     out
 }
 
+/// The photo that `f` stores as tiles, put together. `None` when there are none.
+pub fn tiled(f: bleep.av.Format) -> Option<image.Image> needs { bleep.av.AvSys } {
+    let count = bleep.av.AvSys.tile_count(f)
+    if count == 0 { return .None }
+    let (left, top) = halves(bleep.av.AvSys.tiles_from(f))
+    let (w, h) = halves(bleep.av.AvSys.tiles_size(f))
+    if w == 0 || h == 0 || w * h > MOST_PIXELS { return .None }
+    // Every tile is a whole picture of the same kind, so one decoder takes them all, in turn.
+    let .Some(d) = bleep.av.AvSys.decoder(f, bleep.av.AvSys.tile_stream(f, 0)) else { return .None }
+    defer bleep.av.AvSys.decoder_free(d)
+    let .Some(p) = bleep.av.AvSys.packet_alloc() else { return .None }
+    defer bleep.av.AvSys.packet_free(p)
+    let .Some(fr) = bleep.av.AvSys.frame_alloc() else { return .None }
+    defer bleep.av.AvSys.frame_free(fr)
+    let .Some(scaler) = bleep.av.AvSys.scaler() else { return .None }
+    defer bleep.av.AvSys.scaler_free(scaler)
+    let out: Vec<u8> = Vec.filled<u8>(w * h * 4, 0)
+    let tile: Vec<u8> = []
+    let order: Vec<i32> = []
+    let done: u64 = 0
+    loop {
+        let eof = bleep.av.AvSys.read_packet(f, p) < 0
+        if !eof {
+            for k in 0..count { if bleep.av.AvSys.tile_stream(f, k) == bleep.av.AvSys.packet_stream(p) { order.push(k) } }
+        }
+        let ours = eof || (order.len() > 0 && bleep.av.AvSys.tile_stream(f, order[order.len() - 1]) == bleep.av.AvSys.packet_stream(p))
+        let sent = if ours { bleep.av.AvSys.send_packet(d, if eof { .None } else { .Some(p) }) } else { -1 }
+        bleep.av.AvSys.packet_unref(p)
+        while sent >= 0 && done < order.len() && bleep.av.AvSys.receive_frame(d, fr) >= 0 {
+            let (tw, th) = halves(bleep.av.AvSys.frame_size(fr))
+            let (x, y) = halves(bleep.av.AvSys.tile_at(f, order[done]))
+            done += 1
+            if tw * th > MOST_PIXELS { return .None }
+            if tile.len() != tw * th * 4 { tile = Vec.filled<u8>(tw * th * 4, 0) }
+            if bleep.av.AvSys.scale(scaler, fr, tw.to_u32(), th.to_u32(), 4, mut tile.slice_mut(0, tw * th * 4)) != 0 { return .None }
+            // Tiles may reach over the edge of the photo.
+            for row in 0..th {
+                if y + row < top || y + row - top >= h || x + tw <= left || x >= left + w { continue }
+                let from = left - std.num.min(left, x)
+                let to = std.num.min(tw, left + w - x)
+                let at = ((y + row - top) * w + x + from - left) * 4
+                let _ = std.slice.copy_from(mut out.slice_mut(at, at + (to - from) * 4), tile.view_of()[(row * tw + from) * 4..(row * tw + to) * 4])
+            }
+        }
+        if eof { break }
+    }
+    if done == 0 { return .None }
+    let whole = bleep.picture.turned(bleep.picture.Picture { w: w.to_u32(), h: h.to_u32(), bpp: 4, pixels: out }, bleep.av.AvSys.tiles_turns(f))
+    .Some(image.Image { w: whole.w, h: whole.h, pixels: whole.pixels })
+}
+
+/// Enough for 200 megapixels.
+const MOST_PIXELS: u64 = 210_000_000
+
+priv fn halves(v: u64) -> (u64, u64) { (v >> 32, v & 0xFFFF_FFFF) }
+
+/// An SVG drawing, large enough to zoom into. Text and some effects are not drawn.
+pub fn drawing(data: [u8]) -> Option<image.Image> {
+    let own = svg.probe_svg_viewport(data, 0, 0) catch { _ => { return .None } }
+    let long = std.num.max(std.num.max(own.width, own.height), 1)
+    let (w, h) = (std.num.max(own.width * DRAWN_SIDE / long, 1), std.num.max(own.height * DRAWN_SIDE / long, 1))
+    let s = svg.render(data, w, h) catch { _ => { return .None } }
+    .Some(image.Image { w: s.width.to_u32(), h: s.height.to_u32(), pixels: move s.pixels })
+}
+
+const DRAWN_SIDE: u64 = 4096
+
+/// The only picture in the file at `path`.
+pub fn load(path: str) -> Option<image.Image> needs { bleep.av.AvSys, std.mem.Arena } {
+    let f = bleep.av.open(path) ?? { return .None }
+    defer bleep.av.AvSys.close(f)
+    if tiled(f) is .Some(img) { return .Some(img) }
+    first(f, bleep.av.describe(f).pick(.Video) ?? { return .None }).image
+}
+
+/// A picture of the album next to a song: `cover.jpg`, `folder.png` and the like.
+pub fn cover_beside(path: str) -> Option<str> needs { std.sys.Fs } {
+    let dir = std.path.parent(path) ?? "."
+    let here = if dir == "" { "." } else { dir }
+    let files = std.sys.Fs.list(here) ?? []
+    for name in ["cover", "folder", "front", "album"] {
+        for kind in ["jpg", "jpeg", "png", "webp"] {
+            for e in files { if std.text.lower(e.name) == "$name.$kind" { return .Some(std.path.join(here, e.name)) } }
+        }
+    }
+    .None
+}
+
 /// The picture embedded in a song.
 pub fn cover(f: bleep.av.Format, stream: i32) -> Option<image.Image> needs { bleep.av.AvSys } {
     let .Some(d) = bleep.av.AvSys.decoder(f, stream) else { return .None }
@@ -52,9 +140,7 @@ priv fn decoded(d: bleep.av.Decoder) -> Option<image.Image> needs { bleep.av.AvS
 priv fn full(fr: bleep.av.Frame) -> Option<image.Image> needs { bleep.av.AvSys } {
     let .Some(scaler) = bleep.av.AvSys.scaler() else { return .None }
     defer bleep.av.AvSys.scaler_free(scaler)
-    let size = bleep.av.AvSys.frame_size(fr)
-    let w = size >> 32
-    let h = size & 0xFFFF_FFFF
+    let (w, h) = halves(bleep.av.AvSys.frame_size(fr))
     let long = std.num.max(w, h)
     if long > MAX_SIDE {
         w = std.num.max(w * MAX_SIDE / long, 1)

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-/// Text subtitles. libav turns every text format into ASS events; this reads the part of ASS a
-/// terminal can show: line breaks, italic and bold.
+/// Subtitles. libav turns every text format into ASS events; this reads the part of ASS a
+/// terminal can show: line breaks, italic and bold. The rest of ASS, and subtitles that are
+/// pictures, are drawn into the picture by a `Painter`.
 namespace bleep.subs
 
 const BRACE: u8 = 123
@@ -156,37 +157,69 @@ const CP1251: [u32; 64] = [
     0xB0, 0xB1, 0x406, 0x456, 0x491, 0xB5, 0xB6, 0xB7, 0x451, 0x2116, 0x454, 0xBB, 0x458, 0x405, 0x455, 0x457,
 ]
 
-/// Codecs whose subtitles are text. The rest are pictures.
-pub fn is_text(codec: str) -> bool {
+@derive(Copy, std.Eq, std.Show)
+pub enum Kind {
+    /// Words only, shown as the terminal's own text.
+    Text,
+    /// Words with fonts, colors and places, drawn when the picture is large enough to read them.
+    Styled,
+    /// Always drawn.
+    Pictures,
+}
+
+/// `None` for subtitles that cannot be shown.
+pub fn kind_of(codec: str) -> Option<Kind> {
     match codec {
-        "subrip" | "srt" | "ass" | "ssa" | "webvtt" | "mov_text" | "text" | "microdvd" | "subviewer" | "sami" | "ttml" => true
-        _ => false
+        "subrip" | "srt" | "webvtt" | "mov_text" | "text" | "microdvd" | "subviewer" | "sami" | "ttml" => .Some(.Text)
+        "ass" | "ssa" => .Some(.Styled)
+        "hdmv_pgs_subtitle" | "dvd_subtitle" | "dvb_subtitle" | "xsub" => .Some(.Pictures)
+        _ => .None
     }
 }
 
-/// Every cue of the subtitle file at `path`. Empty when it is not one.
-pub fn load(path: str) -> Vec<Cue> needs { bleep.av.AvSys, std.mem.Arena } {
-    let cues: Vec<Cue> = []
-    let f = bleep.av.open(path) ?? { return cues }
+/// Where to read subtitles from: a stream of the film, or of another file when `path` is set.
+/// A `stream` of -1 is for none.
+pub struct Source { path: str, stream: i32, kind: Kind }
+
+pub const NOTHING: Source = Source { path: "", stream: -1, kind: .Text }
+
+/// A file of subtitles: every cue when they are words, and a painter unless they are only words.
+pub struct Loaded { cues: Vec<Cue>, painter: Option<bleep.av.Painter> }
+
+/// Reads all of `s.path`. The painter is the caller's to free.
+pub fn load(s: Source, wants_painter: bool) -> Loaded needs { bleep.av.AvSys, std.mem.Arena } {
+    let out = Loaded { cues: [], painter: .None }
+    let f = bleep.av.open(s.path) ?? { return out }
     defer bleep.av.AvSys.close(f)
-    let .Some(stream) = bleep.av.describe(f).pick(.Subtitle) else { return cues }
-    let .Some(d) = bleep.av.AvSys.decoder(f, stream) else { return cues }
+    let .Some(d) = bleep.av.AvSys.decoder(f, s.stream) else { return out }
     defer bleep.av.AvSys.decoder_free(d)
-    let .Some(p) = bleep.av.AvSys.packet_alloc() else { return cues }
+    let .Some(p) = bleep.av.AvSys.packet_alloc() else { return out }
     defer bleep.av.AvSys.packet_free(p)
+    if wants_painter && s.kind != .Text { out.painter = bleep.av.AvSys.painter(f, s.stream) }
     while bleep.av.AvSys.read_packet(f, p) >= 0 {
-        if bleep.av.AvSys.packet_stream(p) == stream && read(f, d, p) is .Some(c) { add(mut cues, c) }
+        if bleep.av.AvSys.packet_stream(p) == s.stream && read(f, d, p, s.kind, out.painter) is .Some(c) { add(mut out.cues, c) }
         bleep.av.AvSys.packet_unref(p)
     }
-    cues
+    out
 }
 
-/// Decodes one subtitle packet.
-pub fn read(f: bleep.av.Format, d: bleep.av.Decoder, p: bleep.av.Packet) -> Option<Cue> needs { bleep.av.AvSys } {
+/// Decodes one subtitle packet, and hands it to `painter` too.
+pub fn read(f: bleep.av.Format, d: bleep.av.Decoder, p: bleep.av.Packet, kind: Kind, painter: Option<bleep.av.Painter>) -> Option<Cue> needs { bleep.av.AvSys } {
+    let from = bleep.av.AvSys.packet_ms(f, p)
+    if kind == .Pictures {
+        if painter is .Some(t) { bleep.av.AvSys.painter_picture(t, d, p, from) }
+        return .None
+    }
     let buf: Vec<u8> = Vec.filled<u8>(16384, 0)
     let n = bleep.av.AvSys.subtitle(d, p, mut buf.slice_mut(0, 16384))
     if n <= 0 { return .None }
-    cue(buf.view_of()[0..n.to_u64()], bleep.av.AvSys.packet_ms(f, p), bleep.av.AvSys.packet_len_ms(f, p))
+    let raw: [u8] = buf.view_of()[0..n.to_u64()]
+    let len = bleep.av.AvSys.packet_len_ms(f, p)
+    if painter is .Some(t) {
+        let text = std.bytes.to_str(raw) ?? from_cp1251(raw)
+        for line in std.text.split(text, "\n") { bleep.av.AvSys.painter_line(t, std.bytes.of_str(line).view_of(), from, len) }
+    }
+    cue(raw, from, len)
 }
 
 /// Subtitle files next to the video: `movie.srt`, `movie.ru.srt` and so on, in name order.
@@ -201,7 +234,7 @@ pub fn beside(path: str) -> Vec<str> needs { std.sys.Fs } {
     for e in std.sys.Fs.list(here) ?? [] {
         let low = std.text.lower(e.name)
         if !std.text.starts_with(low, "$stem.") { continue }
-        for kind in [".srt", ".ass", ".ssa", ".vtt"] { if std.text.ends_with(low, kind) { found.push(std.path.join(here, e.name)) } }
+        for kind in [".srt", ".ass", ".ssa", ".vtt", ".idx", ".sup"] { if std.text.ends_with(low, kind) { found.push(std.path.join(here, e.name)) } }
     }
     found.sort()
     found

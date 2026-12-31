@@ -9,7 +9,7 @@ const AT: bleep.picture.Fit = bleep.picture.Fit { col: 2, row: 1, cols: 8, rows:
 
 test "a picture larger than one escape arrives whole and in place" {
     let out = std.bytes.Bytes.new()
-    push_picture(mut out, 7, flat(60, 40, 3), AT, 3, 4)
+    push_picture(mut out, 7, flat(60, 40, 3), .None, AT, 3, 4)
     let t = vt.Terminal.new(24, 80)
     t.feed(out.view_of())
     assert t.kitty_image_count() == 1 && !t.kitty_has_pending()
@@ -24,7 +24,7 @@ test "alternating ids leaves one picture, and deleting leaves none" {
     let t = vt.Terminal.new(24, 80)
     for id in 1u32..4u32 {
         let out = std.bytes.Bytes.new()
-        push_picture(mut out, id, flat(8, 8, 4), AT, 0, 0)
+        push_picture(mut out, id, flat(8, 8, 4), .None, AT, 0, 0)
         if id > 1 { push_delete(mut out, id - 1) }
         t.feed(out.view_of())
         assert t.kitty_image_count() == 1
@@ -40,9 +40,23 @@ test "text drawn over a picture does not remove it, and the cursor stays" {
     let t = vt.Terminal.new(24, 80)
     t.feed_str("ab")
     let out = std.bytes.Bytes.new()
-    push_picture(mut out, 1, flat(8, 8, 3), AT, 0, 0)
+    push_picture(mut out, 1, flat(8, 8, 3), .None, AT, 0, 0)
     t.feed(out.view_of())
     t.feed_str("c")
     assert t.cell(0, 2).codepoint() == 99
     assert t.kitty_placement_count() == 1
+}
+
+test "a packed picture is the same picture" {
+    let p = flat(60, 40, 3)
+    for i in 0u64..40 { p.pixels[i * 183] = 100 }
+    let out = std.bytes.Bytes.new()
+    push_picture(mut out, 7, p, bleep.picture.packed(p, false), AT, 0, 0)
+    assert out.len() < 1500
+    let t = vt.Terminal.new(24, 80)
+    t.feed(out.view_of())
+    assert t.kitty_image_count() == 1
+    let .Some(file) = bleep.picture.packed(p, false) else { assert false; return }
+    let got = image.png_decode(file.view_of(), image.Caps {}, .Libpng)?
+    for i in 0u64..2400 { for k in 0u64..3 { assert got.pixels[i * 4 + k] == p.pixels[i * 3 + k] } }
 }

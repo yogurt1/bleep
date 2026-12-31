@@ -29,32 +29,55 @@ pub fn fit(w: u32, h: u32, room: Room, max_pixels: u64) -> Fit {
     let rows = std.num.clamp((ph + ch / 2) / ch, 1, std.num.max(room.rows, 1).to_u64())
     let out_w = cols * cw
     let out_h = rows * ch
-    let percent: u64 = 100
-    while percent > 5 && out_w * percent / 100 * (out_h * percent / 100) > max_pixels { percent -= 5 }
+    let area = out_w * out_h
+    let part = if area > max_pixels { std.f64.sqrt(max_pixels.to_f64() / area.to_f64()) } else { 1.0 }
     Fit {
         col: (std.num.max(room.cols, 1) - cols.to_u32()) / 2,
         row: (std.num.max(room.rows, 1) - rows.to_u32()) / 2,
         cols: cols.to_u32(),
         rows: rows.to_u32(),
-        w: std.num.max(out_w * percent / 100, 1).to_u32(),
-        h: std.num.max(out_h * percent / 100, 1).to_u32(),
+        w: std.num.max((out_w.to_f64() * part).to_u64(), 1).to_u32(),
+        h: std.num.max((out_h.to_f64() * part).to_u64(), 1).to_u32(),
     }
 }
 
-/// `p` after `turns` clockwise quarter turns.
+/// `p` as a PNG file, which is a third of the size or less. `None` when it cannot be made. A film
+/// loses the two lowest bits of each color for that: hardly seen, and most of the noise.
+pub fn packed(p: Picture, is_film: bool) -> Option<Vec<u8>> {
+    let from: [u8] = p.pixels.view_of()
+    let bpp = p.bpp.to_u64()
+    let count = p.w.to_u64() * p.h.to_u64()
+    let all: Vec<u8> = Vec.with_capacity<u8>(count * 4)
+    let keep: u8 = if is_film { 0xFC } else { 0xFF }
+    for i in 0..count {
+        for k in 0..3 { all.push(from[i * bpp + k] & keep) }
+        all.push(if bpp == 4 { from[i * bpp + 3] } else { 255 })
+    }
+    .Some(image.png_encode(image.Image { w: p.w, h: p.h, pixels: all }) catch { _ => { return .None } })
+}
+
+/// `p` after `turns` clockwise quarter turns, then mirrored left to right if 4 is added to them.
 pub fn turned(move p: Picture, turns: i32) -> Picture {
     if turns == 0 { return p }
     let w = p.w.to_u64()
     let h = p.h.to_u64()
     let bpp = p.bpp.to_u64()
-    let half = turns == 2
-    let nw = if half { w } else { h }
-    let nh = if half { h } else { w }
+    let quarter = turns & 3
+    let mirrored = turns & 4 != 0
+    let across = quarter % 2 == 1
+    let nw = if across { h } else { w }
+    let nh = if across { w } else { h }
     let out: Vec<u8> = Vec.with_capacity<u8>(p.pixels.len())
     let from: [u8] = p.pixels.view_of()
     for y in 0..nh {
-        for x in 0..nw {
-            let (sx, sy) = if half { (w - 1 - x, h - 1 - y) } else if turns == 1 { (y, h - 1 - x) } else { (w - 1 - y, x) }
+        for to in 0..nw {
+            let x = if mirrored { nw - 1 - to } else { to }
+            let (sx, sy) = match quarter {
+                0 => (x, y)
+                1 => (y, h - 1 - x)
+                2 => (w - 1 - x, h - 1 - y)
+                _ => (w - 1 - y, x)
+            }
             let at = (sy * w + sx) * bpp
             for k in 0..bpp { out.push(from[at + k]) }
         }

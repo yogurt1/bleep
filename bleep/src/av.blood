@@ -8,8 +8,11 @@ namespace bleep.av
 @repr(transparent) @derive(Copy) pub struct Frame { priv raw: u64 }
 @repr(transparent) @derive(Copy) pub struct Scaler { priv raw: u64 }
 @repr(transparent) @derive(Copy) pub struct Tempo { priv raw: u64 }
+/// Subtitles that are drawn into the picture.
+@repr(transparent) @derive(Copy) pub struct Painter { priv raw: u64 }
 
-/// Raw calls. `bleep_av_*` live and are explained in `c/av.c`, the rest are libav's own.
+/// Raw calls. `bleep_av_*` live and are explained in `c/av.c`, `bleep_subs_*` in `c/subs.c`, the
+/// rest are libav's own.
 /// `shareable` lets worker tasks decode; one handle still belongs to one task at a time.
 shareable extern service AvSys {
     fn log_level(level: i32) = "av_log_set_level";
@@ -25,6 +28,12 @@ shareable extern service AvSys {
     fn tag(f: Format, stream: i32, key: std.ffi.CStr, mut out: [u8]) -> u64 = "bleep_av_tag";
     fn keep(f: Format, a: i32, b: i32) = "bleep_av_keep";
     fn cover(f: Format, stream: i32) -> Packet = "bleep_av_cover";
+    fn tile_count(f: Format) -> i32 = "bleep_av_tile_count";
+    fn tile_stream(f: Format, tile: i32) -> i32 = "bleep_av_tile_stream";
+    fn tile_at(f: Format, tile: i32) -> u64 = "bleep_av_tile_at";
+    fn tiles_from(f: Format) -> u64 = "bleep_av_tiles_from";
+    fn tiles_size(f: Format) -> u64 = "bleep_av_tiles_size";
+    fn tiles_turns(f: Format) -> i32 = "bleep_av_tiles_turns";
 
     fn decoder(f: Format, stream: i32) -> Option<Decoder> = "bleep_av_decoder";
     fn decoder_free(d: Decoder) = "bleep_av_decoder_free";
@@ -47,11 +56,19 @@ shareable extern service AvSys {
     fn frame_len_ms(f: Format, stream: i32, fr: Frame) -> i64 = "bleep_av_frame_len_ms";
     fn frame_size(fr: Frame) -> u64 = "bleep_av_frame_size";
     fn frame_turns(fr: Frame) -> i32 = "bleep_av_frame_turns";
+    fn frame_is_gpu(fr: Frame) -> i32 = "bleep_av_frame_is_gpu";
     fn frame_samples(fr: Frame, mut out: [f32]) = "bleep_av_frame_samples";
 
     fn scaler() -> Option<Scaler> = "bleep_av_scaler";
     fn scaler_free(s: Scaler) = "bleep_av_scaler_free";
     fn scale(s: Scaler, fr: Frame, w: u32, h: u32, bpp: u32, mut out: [u8]) -> i32 = "bleep_av_scale";
+
+    fn painter(f: Format, stream: i32) -> Option<Painter> = "bleep_subs_stream";
+    fn painter_free(p: Painter) = "bleep_subs_free";
+    fn painter_flush(p: Painter) = "bleep_subs_flush";
+    fn painter_line(p: Painter, line: [u8], ms: i64, len_ms: i64) = "bleep_subs_line";
+    fn painter_picture(p: Painter, d: Decoder, packet: Packet, ms: i64) = "bleep_subs_pictures";
+    fn painter_draw(p: Painter, fr: Frame, ms: i64, w: u32, h: u32, mut rgb: [u8]) = "bleep_subs_draw";
 
     fn tempo(like: Frame, percent: u32) -> Option<Tempo> = "bleep_av_tempo";
     fn tempo_free(t: Tempo) = "bleep_av_tempo_free";
@@ -91,9 +108,11 @@ pub fn open(path: str) -> Format needs { AvSys, std.mem.Arena } fails { Fault } 
 pub fn describe(f: Format) -> Info needs { AvSys } {
     let streams: Vec<Stream> = []
     let sound: i32 = -1
+    let film = false
     for i in 0..AvSys.stream_count(f) {
         let kind = kind_of(AvSys.stream_kind(f, i))
         if kind == .Audio && sound < 0 { sound = i }
+        if kind == .Video { film = true }
         streams.push(Stream {
             index: i,
             kind,
@@ -104,6 +123,8 @@ pub fn describe(f: Format) -> Info needs { AvSys } {
         })
     }
     let ms = AvSys.duration_ms(f)
+    // In a film these name the sound track.
+    if film { sound = -1 }
     Info {
         duration_ms: if ms < 0 { .None } else { .Some(ms) },
         title: file_tag(f, sound, c"title"),

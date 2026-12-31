@@ -1,0 +1,11 @@
+#!/usr/bin/env bash
+#MISE description="Build the player and run it in an emulated terminal"
+#MISE depends=["deps"]
+# Plays short tones when the machine has a sound output.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+
+out=$(mktemp -d)
+trap 'rm -rf "$out"' EXIT
+blood build bleep.main --release -o "$out/bleep"
+blood run e2e.main -- "$out/bleep" bleep/testdata

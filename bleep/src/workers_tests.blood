@@ -16,7 +16,7 @@ test "video: every picture and subtitle in order, then an exact seek" {
         scope {
             let worker = fork {
                 provide { std.mem.Arena } {
-                    let job = bleep.video.Job { path: AV1, stream: 0, subtitles: 2, room: ROOM, max_pixels: 1_000_000, loops: false }
+                    let job = bleep.video.Job { path: AV1, stream: 0, subtitles: bleep.subs.Source { path: "", stream: 2, kind: .Text }, room: ROOM, max_pixels: 1_000_000, loops: false }
                     bleep.video.run(job, orders, items, now)
                 }
             }
@@ -24,9 +24,10 @@ test "video: every picture and subtitle in order, then an exact seek" {
             while ended < 2 {
                 let item = items.recv() catch { _ => { break } }
                 match move item {
-                    .Shot { gen, ms, w, h, picture } => {
-                        assert w == 64 && h == 48 && picture.w == 32 && picture.h == 24
-                        if gen == 0 { shots.push(ms) } else { after.push(ms) }
+                    .Shot { gen, shot } => {
+                        assert shot.w == 64 && shot.h == 48 && shot.picture.w == 32 && shot.picture.h == 24
+                        assert shot.len_ms == 100 && !shot.drawn
+                        if gen == 0 { shots.push(shot.ms) } else { after.push(shot.ms) }
                     }
                     .Words { cue } => if ended == 0 { words = bleep.subs.plain(cue) }
                     .Ended { gen } => {
@@ -47,6 +48,67 @@ test "video: every picture and subtitle in order, then an exact seek" {
     }
 }
 
+/// A picture is larger here than the one in the file, so that subtitles are drawn into it.
+const WIDE: bleep.picture.Room = bleep.picture.Room { cols: 640, rows: 240, cell_w: 1, cell_h: 2 }
+
+/// Plays the film with these subtitles, and returns the color at (`x`, `y`) of each picture.
+/// Returns nothing for styled ones on a machine without fonts, where their words are shown.
+fn colors_at(x: u64, y: u64, path: str, kind: bleep.subs.Kind) -> Vec<(i64, u8, u8, u8)> needs { bleep.av.AvSys, std.tasks.Tasks } {
+    let orders = std.sync.Channel.new<bleep.video.Order>(0)
+    let items = std.sync.Channel.new<bleep.video.Item>(4)
+    let now = std.sync.Atomic.new<i64>(std.i64.MIN)
+    let out: Vec<(i64, u8, u8, u8)> = []
+    scope {
+        let worker = fork {
+            provide { std.mem.Arena } {
+                let job = bleep.video.Job { path: AV1, stream: 0, subtitles: bleep.subs.Source { path: path.clone(), stream: 0, kind }, room: WIDE, max_pixels: 1_000_000, loops: false }
+                bleep.video.run(job, orders, items, now)
+            }
+        }
+        loop {
+            let item = items.recv() catch { _ => { break } }
+            match move item {
+                .Shot { shot, .. } => {
+                    assert shot.picture.w == 640 && shot.picture.h == 480
+                    if kind == .Styled && !shot.drawn { continue }
+                    let at = (y * 640 + x) * shot.picture.bpp.to_u64()
+                    let px: [u8] = shot.picture.pixels.view_of()
+                    out.push((shot.ms, px[at], px[at + 1], px[at + 2]))
+                }
+                .Words { .. } => {}
+                .Ended { .. } => { break }
+            }
+        }
+        std.sync.Channel.close(orders)
+        std.tasks.Task.join_ok(move worker)
+    }
+    std.sync.Channel.release(move orders)
+    std.sync.Channel.release(move items)
+    out
+}
+
+/// A drawing needs no font, which a machine may not have.
+const STYLED: str = "[Script Info]\nScriptType: v4.00+\nPlayResX: 640\nPlayResY: 480\n\n[V4+ Styles]\nFormat: Name, Fontname, Fontsize, PrimaryColour, Outline, Shadow, Alignment\nStyle: Default,Arial,20,&H00FF00FF,0,0,7\n\n[Events]\nFormat: Layer, Start, End, Style, Text\nDialogue: 0,0:00:00.30,0:00:00.60,Default,{\\pos(100,100)\\p1}m 0 0 l 200 0 200 100 0 100{\\p0}\n"
+
+test "video: styled subtitles are drawn where and when they say" {
+    provide { std.sys.Host, bleep.av.AvSys, std.tasks.PoolTasks } {
+        let dir = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = dir.join("film.ass")?
+        std.sys.Fs.write(path, std.bytes.of_str(STYLED))?
+        for (ms, r, g, b) in colors_at(200, 150, path, .Styled) { assert ((r, g, b) == (255, 0, 255)) == (ms >= 300 && ms < 600) }
+        for (_, r, g, b) in colors_at(200, 250, path, .Styled) { assert (r, g, b) != (255, 0, 255) }
+    }
+}
+
+test "video: subtitles that are pictures are drawn at their time" {
+    provide { bleep.av.AvSys, std.tasks.PoolTasks } {
+        for (ms, r, g, b) in colors_at(240, 444, "bleep/testdata/box.sup", .Pictures) {
+            assert (r > 200 && g > 200 && b < 60) == (ms >= 500)
+        }
+    }
+}
+
 test "sound: speed changes the length, not the place" {
     provide { std.sys.Host, bleep.av.AvSys, bleep.sound.AudioSys, std.tasks.PoolTasks } {
         assert bleep.sound.AudioSys.open(bleep.sound.RATE, bleep.sound.RING_FRAMES) == 0
@@ -56,17 +118,18 @@ test "sound: speed changes the length, not the place" {
         let notes = std.sync.Channel.new<bleep.audio.Note>(0)
         scope {
             let worker = fork {
-                provide { std.mem.Arena } { bleep.audio.run(bleep.audio.Job { path: AV1, stream: 1 }, orders, notes) }
+                provide { std.mem.Arena } { bleep.audio.run(bleep.audio.Job { path: AV1, stream: 1, opens: false }, orders, notes) }
             }
             let gen: u32 = 0
             for (speed, from, want) in [(200u32, 0i64, 24_000i64), (100, 500, 24_000), (25, 900, 19_200)] {
                 gen += 1
-                let _ = orders.send(bleep.audio.Play { ms: from, speed, gen })
+                let _ = orders.send(bleep.audio.Play { ms: from, speed, gen, stream: 1 })
                 let start: i64 = -1
                 loop {
                     match notes.recv() catch { _ => { break } } {
                         .Started { gen: g, ms, at } => {
-                            assert g == gen && ms <= from && ms > from - 30
+                            let begun = ms - bleep.audio.lead_ms(speed)
+                            assert g == gen && begun <= from && begun > from - 30
                             start = at.to_i64()
                         }
                         .Ended { gen: g, at } => {

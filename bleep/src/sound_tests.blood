@@ -8,7 +8,8 @@ test "the clock follows playback and stops on pause" {
         defer AudioSys.close()
         let silence: Vec<f32> = Vec.filled<f32>(48000 * CHANNELS, 0.0)
         assert AudioSys.push(silence.items.slice(0, silence.len())) == 24000
-        for _ in 0..100 {
+        // A sound server may need seconds to start: two of them were seen on an emulated machine.
+        for _ in 0..500 {
             if AudioSys.played() > 0 { break }
             std.sys.Clock.sleep(std.time.millis(10))
         }

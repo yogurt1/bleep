@@ -52,3 +52,14 @@ test "cues stay in order, overlap, and are not added twice" {
     assert active(cues.view_of(), 2100) == [0, 1, 2]
     assert active(cues.view_of(), 2500) == [1, 2]
 }
+
+test "a file next to the film counts from the start of the film" {
+    provide { std.sys.Host, bleep.av.AvSys, std.mem.Arena } {
+        let dir = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = dir.join("film.srt")?
+        std.sys.Fs.write(path, std.bytes.of_str("1\n00:01:30,000 --> 00:01:32,000\nLate\n"))?
+        let l = load(Source { path, stream: 0, kind: .Text }, false)
+        assert l.cues.len() == 1 && l.cues[0].from_ms == 90_000 && l.cues[0].to_ms == 92_000
+    }
+}

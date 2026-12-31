@@ -10,10 +10,12 @@ const CHUNK: u64 = 4096
 pub const FILE_MARK: str = "tty-graphics-protocol"
 
 /// Shows `p` as image `id` over the cells of `at`, whose room starts at `col`, `row`.
-/// The pixels travel in the escape itself, which also works over SSH.
-pub fn push_picture(mut out: std.bytes.Bytes, id: u32, p: bleep.picture.Picture, at: bleep.picture.Fit, col: u32, row: u32) {
-    let b64 = std.enc.base64_str(p.pixels.view_of(), .Standard)
-    open(mut out, id, p, at, col, row, "d")
+/// The pixels travel in the escape itself, which also works over SSH. The terminal answers with
+/// `id` once it has the picture.
+/// `png` is the same picture packed, if it is.
+pub fn push_picture(mut out: std.bytes.Bytes, id: u32, p: bleep.picture.Picture, png: Option<Vec<u8>>, at: bleep.picture.Fit, col: u32, row: u32) {
+    let b64 = std.enc.base64_str(if png is .Some(file) { file.view_of() } else { p.pixels.view_of() }, .Standard)
+    open(mut out, id, if png is .Some(_) { "f=100" } else { raw(p) }, at, col, row, "d")
     let total = b64.len()
     let from: u64 = 0
     while true {
@@ -28,26 +30,34 @@ pub fn push_picture(mut out: std.bytes.Bytes, id: u32, p: bleep.picture.Picture,
     out.push_str("\u{1b}8")
 }
 
-/// Same, with the pixels already in the file at `path`. Much less for the terminal to parse.
-pub fn push_file(mut out: std.bytes.Bytes, id: u32, p: bleep.picture.Picture, at: bleep.picture.Fit, col: u32, row: u32, path: str) {
-    open(mut out, id, p, at, col, row, "t")
+/// How a terminal on this machine gets at pixels without parsing them.
+@derive(Copy, std.Eq, std.Show)
+pub enum Medium { File, Memory }
+
+priv fn letter(m: Medium) -> str { if m == .File { "t" } else { "s" } }
+
+/// Same, with the pixels already in the file or the shared memory called `name`.
+pub fn push_named(mut out: std.bytes.Bytes, id: u32, p: bleep.picture.Picture, at: bleep.picture.Fit, col: u32, row: u32, by: Medium, name: str) {
+    open(mut out, id, raw(p), at, col, row, letter(by))
     out.push_str(";")
-    out.push_str(std.enc.base64_str(std.bytes.of_str(path).view_of(), .Standard))
+    out.push_str(std.enc.base64_str(std.bytes.of_str(name).view_of(), .Standard))
     out.push_str("\u{1b}\\\u{1b}8")
 }
 
-/// Asks whether the terminal can read the file at `path`, which holds one RGB pixel. It answers
-/// with `id`, and shows nothing.
-pub fn push_question(mut out: std.bytes.Bytes, id: u32, path: str) {
-    out.push_str("\u{1b}_Ga=q,i=$id,t=t,f=24,s=1,v=1;")
-    out.push_str(std.enc.base64_str(std.bytes.of_str(path).view_of(), .Standard))
+/// Asks whether the terminal can read what is called `name`, which holds one RGB pixel. It
+/// answers with `id`, and shows nothing.
+pub fn push_question(mut out: std.bytes.Bytes, id: u32, by: Medium, name: str) {
+    out.push_str("\u{1b}_Ga=q,i=$id,t=${letter(by)},f=24,s=1,v=1;")
+    out.push_str(std.enc.base64_str(std.bytes.of_str(name).view_of(), .Standard))
     out.push_str("\u{1b}\\")
 }
 
+priv fn raw(p: bleep.picture.Picture) -> str { "f=${p.bpp * 8},s=${p.w},v=${p.h}" }
+
 /// Saves the cursor, moves to the picture's corner and starts the first escape.
-priv fn open(mut out: std.bytes.Bytes, id: u32, p: bleep.picture.Picture, at: bleep.picture.Fit, col: u32, row: u32, medium: str) {
+priv fn open(mut out: std.bytes.Bytes, id: u32, format: str, at: bleep.picture.Fit, col: u32, row: u32, medium: str) {
     out.push_str("\u{1b}7\u{1b}[${row + at.row + 1};${col + at.col + 1}H")
-    out.push_str("\u{1b}_Ga=T,q=2,C=1,i=$id,p=1,z=$Z,t=$medium,f=${p.bpp * 8},s=${p.w},v=${p.h},c=${at.cols},r=${at.rows}")
+    out.push_str("\u{1b}_Ga=T,C=1,i=$id,p=1,z=$Z,t=$medium,$format,c=${at.cols},r=${at.rows}")
 }
 
 /// Takes image `id` off the screen and frees it.

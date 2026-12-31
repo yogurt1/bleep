@@ -6,18 +6,28 @@ cd "$(dirname "$0")/../third_party"
 die() { echo "sources: $*" >&2; exit 1; }
 command -v jq >/dev/null || die "jq is not installed, run: mise install"
 
-jq -r 'to_entries[] | [.key, .value.repo, .value.tag, .value.commit] | @tsv' libs.json |
-while IFS=$'\t' read -r name repo tag commit; do
-    if [ -e "$name/.git" ] && [ "$(git -C "$name" rev-parse HEAD)" = "$commit" ]; then
-        echo "sources: $name $tag is here"
-        continue
+# name repo tag commit
+fetch() {
+    if [ -e "$1/.git" ] && [ "$(git -C "$1" rev-parse HEAD)" = "$4" ]; then
+        echo "sources: $1 $3 is here"
+        return
     fi
-    echo "sources: downloading $name $tag"
-    rm -rf "$name.part"
-    git -c advice.detachedHead=false clone --quiet --depth 1 --branch "$tag" "$repo" "$name.part" </dev/null
+    echo "sources: downloading $1 $3"
+    rm -rf "$1.part"
+    git -c advice.detachedHead=false clone --quiet --depth 1 --branch "$3" "$2" "$1.part" </dev/null
     # A tag can be moved, a commit cannot.
-    got=$(git -C "$name.part" rev-parse HEAD)
-    [ "$got" = "$commit" ] || die "$name $tag is commit $got, libs.json says $commit"
-    rm -rf "$name"
-    mv "$name.part" "$name"
-done
+    local got
+    got=$(git -C "$1.part" rev-parse HEAD)
+    [ "$got" = "$4" ] || die "$1 $3 is commit $got, libs.json says $4"
+    rm -rf "$1"
+    mv "$1.part" "$1"
+}
+
+# All at once: they come from different servers.
+jobs=()
+while IFS=$'\t' read -r name repo tag commit; do
+    fetch "$name" "$repo" "$tag" "$commit" &
+    jobs+=($!)
+done < <(jq -r --arg os "$(uname -s)" \
+    'to_entries[] | select((.value.only // $os) == $os) | [.key, .value.repo, .value.tag, .value.commit] | @tsv' libs.json)
+for job in "${jobs[@]}"; do wait "$job"; done

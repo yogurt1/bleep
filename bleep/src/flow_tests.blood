@@ -1,0 +1,77 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+namespace bleep.flow
+
+const MS: u64 = 1_000_000
+const EVERY: u64 = 33 * MS
+
+/// Plays from second `from` to `to` over a way that carries `per_ms` pixels each millisecond and
+/// answers `delay` later. Returns the pixels per picture at the end and how many pictures got through.
+fn carry(mut f: Flow, from: u64, to: u64, per_ms: u64, delay: u64) -> (u64, u64) {
+    let free: u64 = 0
+    let answers: Vec<u64> = []
+    let made: Vec<u64> = []
+    let shown: u64 = 0
+    let t = from * 1000 * MS
+    while t < to * 1000 * MS {
+        while answers.len() > 0 && answers[0] <= t { let _ = f.answered(answers.remove(0) ?? t, t, EVERY) }
+        if t % EVERY == 0 && f.ready(t, EVERY) {
+            // Pictures are made ahead, so a new size takes a while to show.
+            made.push(f.pixels)
+            let pixels = made[made.len() - std.num.min(made.len(), 5)]
+            f.wrote(t, t, t, pixels)
+            free = std.num.max(free, t) + pixels * MS / per_ms
+            answers.push(free + delay)
+            shown += 1
+        }
+        t += MS
+    }
+    (f.pixels, shown)
+}
+
+test "a quick way gets the largest pictures" {
+    let f = Flow.new(900_000, 200_000, 2_000_000, 0, 0)
+    let (pixels, shown) = carry(mut f, 0, 10, 1_000_000, MS)
+    assert pixels == 2_000_000 && shown > 295
+}
+
+test "a slow way gets smaller pictures instead of late ones" {
+    // Room for 300,000 pixels in each picture's time.
+    let f = Flow.new(900_000, 50_000, 2_000_000, 0, 0)
+    let (pixels, _) = carry(mut f, 0, 20, 9_000, MS)
+    assert pixels <= 290_000 && pixels >= 150_000
+    let (_, shown) = carry(mut f, 20, 30, 9_000, MS)
+    assert shown > 270
+}
+
+test "a long way is not taken for a slow one" {
+    let f = Flow.new(100_000, 50_000, 900_000, UNKNOWN, 0)
+    let (pixels, shown) = carry(mut f, 0, 10, 1_000_000, 150 * MS)
+    assert pixels == 900_000 && shown > 250
+}
+
+test "answers read late are not taken for a slow way" {
+    let f = Flow.new(500_000, 50_000, 900_000, 30 * MS, 0)
+    for i in 0u64..100 {
+        let at = i * EVERY
+        f.wrote(at, at, at + MS, f.pixels)
+        // There after 30 ms, read up to 25 ms later.
+        let _ = f.answered(at + 30 * MS, at + (30 + i * 7 % 25) * MS, EVERY)
+    }
+    assert f.pixels == 900_000
+}
+
+test "a write that takes long is a slow way, whenever its answer is read" {
+    let f = Flow.new(500_000, 50_000, 900_000, 0, 0)
+    for i in 0u64..10 {
+        f.wrote(i * EVERY, i * EVERY, i * EVERY + 60 * MS, f.pixels)
+        let _ = f.answered(i * EVERY, i * EVERY + 60 * MS, EVERY)
+    }
+    assert f.pixels < 300_000
+}
+
+test "a terminal that never answers is not waited for" {
+    let f = Flow.new(500_000, 50_000, 900_000, 0, 0)
+    for i in 0u64..2 { assert f.ready(i * EVERY, EVERY); f.wrote(i * EVERY, i * EVERY, i * EVERY, 500_000) }
+    assert !f.ready(1000 * MS, EVERY)
+    assert f.ready(3000 * MS, EVERY) && f.pixels == 500_000
+}

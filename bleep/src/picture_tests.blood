@@ -36,3 +36,8 @@ test "turns clockwise" {
     let three = turned(letters(), 3)
     assert three.w == 2 && three.h == 3 && three.pixels == [3, 6, 2, 5, 1, 4]
 }
+
+test "4 mirrors after turning" {
+    assert turned(letters(), 4).pixels == [3, 2, 1, 6, 5, 4]
+    assert turned(letters(), 5).pixels == [1, 4, 2, 5, 3, 6]
+}

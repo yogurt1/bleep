@@ -8,7 +8,9 @@
 #include <libavfilter/buffersrc.h>
 #include <libavformat/avformat.h>
 #include <libavutil/channel_layout.h>
+#include <libavutil/cpu.h>
 #include <libavutil/display.h>
+#include <libavutil/hwcontext.h>
 #include <libavutil/pixdesc.h>
 #include <libswscale/swscale.h>
 #include <math.h>
@@ -37,8 +39,15 @@ AVFormatContext *bleep_av_open(const char *path) {
 
 void bleep_av_close(AVFormatContext *f) { avformat_close_input(&f); }
 
-// Files may start at any timestamp. bleep counts from the first one.
-static int64_t start_us(const AVFormatContext *f) { return f->start_time == AV_NOPTS_VALUE ? 0 : f->start_time; }
+// Films and songs may start at any timestamp, and bleep counts from the first one. A file with
+// only subtitles counts from the start of its film.
+static int64_t start_us(const AVFormatContext *f) {
+    for (unsigned i = 0; i < f->nb_streams; i++) {
+        enum AVMediaType t = f->streams[i]->codecpar->codec_type;
+        if (t == AVMEDIA_TYPE_VIDEO || t == AVMEDIA_TYPE_AUDIO) return f->start_time == AV_NOPTS_VALUE ? 0 : f->start_time;
+    }
+    return 0;
+}
 
 static int64_t to_ms(const AVFormatContext *f, int32_t i, int64_t ts) {
     if (ts == AV_NOPTS_VALUE) return 0;
@@ -94,17 +103,82 @@ void bleep_av_keep(AVFormatContext *f, int32_t a, int32_t b) {
 // The embedded cover. Owned by `f`.
 AVPacket *bleep_av_cover(AVFormatContext *f, int32_t i) { return &f->streams[i]->attached_pic; }
 
+// ---- photos made of tiles, as phones write HEIC
+
+static const AVStreamGroup *tiles(const AVFormatContext *f) {
+    const AVStreamGroup *first = NULL;
+    for (unsigned i = 0; i < f->nb_stream_groups; i++) {
+        const AVStreamGroup *g = f->stream_groups[i];
+        if (g->type != AV_STREAM_GROUP_PARAMS_TILE_GRID) continue;
+        if (g->disposition & AV_DISPOSITION_DEFAULT) return g;
+        if (!first) first = g;
+    }
+    return first;
+}
+
+// 0 for a file that is not one. The calls below need a file that is.
+int32_t bleep_av_tile_count(const AVFormatContext *f) {
+    const AVStreamGroup *g = tiles(f);
+    return g ? (int32_t)g->params.tile_grid->nb_tiles : 0;
+}
+
+int32_t bleep_av_tile_stream(const AVFormatContext *f, int32_t k) {
+    const AVStreamGroup *g = tiles(f);
+    return g->streams[g->params.tile_grid->offsets[k].idx]->index;
+}
+
+static uint64_t two(int a, int b) { return (uint64_t)(uint32_t)a << 32 | (uint32_t)b; }
+
+// Left << 32 | top of tile `k` on the canvas.
+uint64_t bleep_av_tile_at(const AVFormatContext *f, int32_t k) {
+    const AVStreamGroupTileGrid *t = tiles(f)->params.tile_grid;
+    return two(t->offsets[k].horizontal, t->offsets[k].vertical);
+}
+
+// The part of the canvas that is the photo: left << 32 | top, and width << 32 | height.
+uint64_t bleep_av_tiles_from(const AVFormatContext *f) {
+    const AVStreamGroupTileGrid *t = tiles(f)->params.tile_grid;
+    return two(t->horizontal_offset, t->vertical_offset);
+}
+uint64_t bleep_av_tiles_size(const AVFormatContext *f) {
+    const AVStreamGroupTileGrid *t = tiles(f)->params.tile_grid;
+    return two(t->width, t->height);
+}
+
+static int32_t orient(const int32_t *matrix) {
+    int32_t m[9];
+    if (!matrix) return 0;
+    memcpy(m, matrix, sizeof m);
+    int mirrored = (double)m[0] * m[4] < (double)m[1] * m[3];
+    if (mirrored) av_display_matrix_flip(m, 1, 0);
+    double ccw = av_display_rotation_get(m);
+    return (isnan(ccw) ? 0 : (int32_t)lround(-ccw / 90) & 3) | mirrored << 2;
+}
+
+int32_t bleep_av_tiles_turns(const AVFormatContext *f) {
+    const AVStreamGroupTileGrid *t = tiles(f)->params.tile_grid;
+    const AVPacketSideData *sd = av_packet_side_data_get(t->coded_side_data, t->nb_coded_side_data, AV_PKT_DATA_DISPLAYMATRIX);
+    return orient(sd ? (const int32_t *)sd->data : NULL);
+}
+
 // ---- decoding
+
+// From 1280x720 on the graphics chip saves a good part of the work. More threads than this
+// only take memory: with one for each of 16 cores a 4K film needed 960 MB.
+enum { GPU_PIXELS = 1280 * 720, THREADS = 8 };
 
 AVCodecContext *bleep_av_decoder(const AVFormatContext *f, int32_t i) {
     const AVCodecParameters *par = f->streams[i]->codecpar;
     const AVCodec *codec = avcodec_find_decoder(par->codec_id);
     AVCodecContext *c = codec ? avcodec_alloc_context3(codec) : NULL;
     if (!c) return NULL;
-    c->thread_count = 0; // one per core
+    c->thread_count = FFMIN(av_cpu_count(), THREADS);
     c->pkt_timebase = f->streams[i]->time_base;
     // Old subtitle files are often not UTF-8. src/subs.blood converts them.
     c->sub_charenc_mode = FF_SUB_CHARENC_MODE_IGNORE;
+    // libav goes on without the chip when it cannot take the file.
+    if ((int64_t)par->width * par->height >= GPU_PIXELS)
+        av_hwdevice_ctx_create(&c->hw_device_ctx, AV_HWDEVICE_TYPE_VIDEOTOOLBOX, NULL, NULL, 0);
     if (avcodec_parameters_to_context(c, par) < 0 || avcodec_open2(c, codec, NULL) < 0) avcodec_free_context(&c);
     return c;
 }
@@ -161,26 +235,70 @@ uint64_t bleep_av_frame_size(const AVFrame *fr) {
     return (w ? w : 1) << 32 | (uint32_t)fr->height;
 }
 
-// Clockwise quarter turns that put the picture upright. Phones store them in EXIF or the container.
+// What puts the picture upright: clockwise quarter turns, plus 4 to mirror it left to right
+// after them. Phones store this in EXIF or the container.
 int32_t bleep_av_frame_turns(const AVFrame *fr) {
     const AVFrameSideData *sd = av_frame_get_side_data(fr, AV_FRAME_DATA_DISPLAYMATRIX);
-    double ccw = sd ? av_display_rotation_get((const int32_t *)sd->data) : 0;
-    return isnan(ccw) ? 0 : (int32_t)lround(-ccw / 90) & 3;
+    return orient(sd ? (const int32_t *)sd->data : NULL);
 }
 
-struct SwsContext *bleep_av_scaler(void) {
-    struct SwsContext *s = sws_alloc_context();
-    if (s) s->threads = 0; // one per core
+// 1 when the graphics chip decoded it.
+int32_t bleep_av_frame_is_gpu(const AVFrame *fr) { return fr->hw_frames_ctx != NULL; }
+
+struct bleep_scaler {
+    struct SwsContext *size, *color;
+    AVFrame *small;
+};
+
+void bleep_av_scaler_free(struct bleep_scaler *s) {
+    sws_freeContext(s->size);
+    sws_freeContext(s->color);
+    av_frame_free(&s->small);
+    av_free(s);
+}
+
+struct bleep_scaler *bleep_av_scaler(void) {
+    struct bleep_scaler *s = av_mallocz(sizeof *s);
+    if (!s) return NULL;
+    s->size = sws_alloc_context();
+    s->color = sws_alloc_context();
+    s->small = av_frame_alloc();
+    if (!s->size || !s->color || !s->small) {
+        bleep_av_scaler_free(s);
+        return NULL;
+    }
+    s->size->threads = s->color->threads = 0; // one per core
     return s;
 }
 
-void bleep_av_scaler_free(struct SwsContext *s) { sws_freeContext(s); }
+// Turning HDR into the colors of a terminal is slow, so it is done on a picture that is small already.
+static const AVFrame *shrunk(struct bleep_scaler *s, const AVFrame *src, int w, int h) {
+    if ((int64_t)src->width * src->height <= (int64_t)w * h * 3 / 2) return src;
+    AVFrame *to = s->small;
+    if (to->width != w || to->height != h) {
+        av_frame_unref(to);
+        to->format = AV_PIX_FMT_YUV444P10;
+        to->width = w;
+        to->height = h;
+        if (av_frame_get_buffer(to, 0) < 0) return src;
+    }
+    to->colorspace = src->colorspace;
+    to->color_range = src->color_range;
+    to->color_primaries = src->color_primaries;
+    to->color_trc = src->color_trc;
+    return sws_scale_frame(s->size, to, src) < 0 ? src : to;
+}
 
 // Scales into packed 8-bit RGB (`bpp` 3) or straight-alpha RGBA (`bpp` 4). 0 on success.
-int32_t bleep_av_scale(struct SwsContext *s, AVFrame *src, uint32_t w, uint32_t h, uint32_t bpp, uint8_t *out, size_t len) {
+int32_t bleep_av_scale(struct bleep_scaler *s, AVFrame *src, uint32_t w, uint32_t h, uint32_t bpp, uint8_t *out, size_t len) {
     if (len < (size_t)w * h * bpp) return -1;
-    AVFrame *dst = av_frame_alloc();
-    if (!dst) return -1;
+    int rc = -1;
+    AVFrame *dst = av_frame_alloc(), *soft = av_frame_alloc();
+    if (!dst || !soft) goto done;
+    if (src->hw_frames_ctx) {
+        if (av_hwframe_transfer_data(soft, src, 0) < 0 || av_frame_copy_props(soft, src) < 0) goto done;
+        src = soft;
+    }
     // Untagged video follows the usual rule: BT.709 for HD, BT.601 below.
     if (src->colorspace == AVCOL_SPC_UNSPECIFIED)
         src->colorspace = src->height >= 720 ? AVCOL_SPC_BT709 : AVCOL_SPC_SMPTE170M;
@@ -194,8 +312,10 @@ int32_t bleep_av_scale(struct SwsContext *s, AVFrame *src, uint32_t w, uint32_t 
     dst->color_trc = hdr ? AVCOL_TRC_IEC61966_2_1 : src->color_trc;
     dst->data[0] = out;
     dst->linesize[0] = (int)(w * bpp);
-    int rc = sws_scale_frame(s, dst, src);
+    rc = sws_scale_frame(s->color, dst, hdr ? shrunk(s, src, (int)w, (int)h) : src);
+done:
     av_frame_free(&dst);
+    av_frame_free(&soft);
     return rc < 0 ? rc : 0;
 }
 

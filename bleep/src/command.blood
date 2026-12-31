@@ -1,0 +1,338 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+/// The command line that `:` opens, after Vim's. Any start of a command's name will do, and a
+/// time alone goes there: `:1:30`.
+namespace bleep.command
+
+pub struct Command {
+    name: str,
+    /// What comes after the name, empty for nothing.
+    takes: str,
+    does: str,
+    fits: Fits,
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub enum Fits {
+    All,
+    /// Anything but a still picture.
+    Moving,
+    /// Films and songs.
+    Playing,
+    Video,
+    Picture,
+}
+
+/// In the order in which short forms are tried, so `:s` is `:seek` and `:p` is `:pause`.
+pub const COMMANDS: [Command; 14] = [
+    Command { name: "quit", takes: "", does: "leave", fits: .All },
+    Command { name: "pause", takes: "", does: "pause, or go on", fits: .Moving },
+    Command { name: "play", takes: "", does: "go on", fits: .Moving },
+    Command { name: "seek", takes: "1:30, +10, -10, 50%", does: "go there, also :1:30", fits: .Playing },
+    Command { name: "speed", takes: "0.25 to 2", does: "set the speed", fits: .Moving },
+    Command { name: "subtitles", takes: "number, name, off", does: "list or choose", fits: .Video },
+    Command { name: "volume", takes: "0 to 100, +10, -10", does: "set the volume", fits: .Playing },
+    Command { name: "mute", takes: "", does: "sound off", fits: .Playing },
+    Command { name: "unmute", takes: "", does: "sound on", fits: .Playing },
+    Command { name: "audio", takes: "number, name", does: "list or choose", fits: .Playing },
+    Command { name: "zoom", takes: "100 to 800, fit", does: "set the size", fits: .Picture },
+    Command { name: "info", takes: "", does: "about the file", fits: .All },
+    Command { name: "keys", takes: "", does: "list the keys", fits: .All },
+    Command { name: "help", takes: "", does: "this list", fits: .All },
+]
+
+/// What a command may refer to.
+pub struct Around { mode: bleep.keys.Mode, subtitles: Vec<str>, sounds: Vec<str>, speed: u32, volume: u32, zoom: u32 }
+
+@derive(std.Eq, std.Show)
+pub enum Said { Do { act: bleep.keys.Act }, Tell { text: str }, Wrong { text: str } }
+
+pub fn fits(c: Command, mode: bleep.keys.Mode) -> bool {
+    match c.fits {
+        .All => true
+        .Moving => mode != .Still
+        .Playing => mode == .Audio || mode == .Video
+        .Video => mode == .Video
+        .Picture => mode == .Still
+    }
+}
+
+/// Reads a line without its `:`.
+pub fn read(line: str, a: Around) -> Said {
+    let text = std.text.trim(line)
+    if text == "" { return .Do { act: .None } }
+    let (word, rest) = split(text)
+    if word == "" { return if a.mode == .Audio || a.mode == .Video { seek(text) } else { wrong("not a command: $text") } }
+    let .Some(i) = find(word, a.mode) else {
+        // Typed without switching the keyboard over.
+        let typed = latin(text)
+        return if typed != text { read(typed, a) } else { wrong("not a command: $word") }
+    }
+    let c = COMMANDS[i]
+    if c.takes == "" && rest != "" { return wrong(":${c.name} takes nothing") }
+    match c.name {
+        "quit" => .Do { act: .Quit }
+        "pause" => .Do { act: .Pause }
+        "play" => .Do { act: .PauseTo { on: false } }
+        "seek" => if rest == "" { wrong("where to? ${c.takes}") } else { seek(rest) }
+        "speed" => speed(rest, a)
+        "subtitles" => track(rest, a.subtitles, true)
+        "volume" => volume(rest, a)
+        "mute" => .Do { act: .MuteTo { on: true } }
+        "unmute" => .Do { act: .MuteTo { on: false } }
+        "audio" => track(rest, a.sounds, false)
+        "zoom" => zoom(rest, a)
+        "info" => .Do { act: .Info }
+        "keys" => .Do { act: .Help { page: .Keys } }
+        _ => .Do { act: .Help { page: .Commands } }
+    }
+}
+
+priv fn wrong(move text: str) -> Said { .Wrong { text } }
+
+/// The command's name in lower case and the rest. No name when the line is a time.
+priv fn split(text: str) -> (str, str) {
+    let first = text.byte(0)
+    if (first >= 48 && first < 58) || first == 43 || first == 45 || first == 36 { return ("", text.clone()) }
+    let at: u64 = 0
+    while at < text.len() && text.byte(at) != 32 && !(text.byte(at) >= 48 && text.byte(at) < 58) { at += 1 }
+    // Vim's `:q!`, and `:vol+10`.
+    let end = at
+    while end > 1 && (text.byte(end - 1) == 33 || text.byte(end - 1) == 43 || text.byte(end - 1) == 45) { end -= 1 }
+    let from = if end < at && text.byte(end) == 33 { at } else { end }
+    (std.text.lower(text[0..end]), std.text.trim(text[from..text.len()]).clone())
+}
+
+/// Index of the first command that starts with `word`, among those that make sense now.
+pub fn find(word: str, mode: bleep.keys.Mode) -> Option<u64> {
+    match word {
+        "x" | "wq" | "qa" | "exit" => return .Some(0)
+        _ => {}
+    }
+    for i in 0..COMMANDS.len { if fits(COMMANDS[i], mode) && std.text.starts_with(COMMANDS[i].name, word) { return .Some(i) } }
+    .None
+}
+
+priv fn seek(text: str) -> Said {
+    let first = text.byte(0)
+    if text == "$" { return .Do { act: .SeekPercent { percent: 100 } } }
+    if text.byte(text.len() - 1) == 37 {
+        let .Some(p) = number(text[0..text.len() - 1]) else { return wrong("not a time: $text") }
+        return if p > 100 { wrong("there is no $p %") } else { .Do { act: .SeekPercent { percent: p.to_i64() } } }
+    }
+    let signed = first == 43 || first == 45
+    let .Some(ms) = time(if signed { std.text.trim(text[1..text.len()]) } else { text }) else { return wrong("not a time: $text") }
+    if first == 43 { .Do { act: .SeekBy { ms } } } else if first == 45 { .Do { act: .SeekBy { ms: -ms } } } else { .Do { act: .SeekTo { ms } } }
+}
+
+/// `90`, `1:30`, `1:02:03`, with a fraction if you like: milliseconds.
+pub fn time(text: str) -> Option<i64> {
+    let total: i64 = 0
+    let parts = std.text.split(text, ":")
+    if parts.len() > 3 { return .None }
+    for i in 0..parts.len() {
+        let last = i + 1 == parts.len()
+        let part = parts[i]
+        let dot = if last { std.text.find(part, ".") ?? part.len() } else { part.len() }
+        let whole = number(part[0..dot]) ?? { return .None }
+        if i > 0 && whole >= 60 { return .None }
+        total = total * 60 + whole.to_i64() * 1000
+        if dot < part.len() {
+            let digits = part[dot + 1..part.len()]
+            let scale: i64 = 100
+            for k in 0..digits.len() {
+                if digits.byte(k) < 48 || digits.byte(k) > 57 { return .None }
+                total += (digits.byte(k) - 48).to_i64() * scale
+                scale /= 10
+            }
+        }
+    }
+    .Some(total)
+}
+
+/// Digits only, and no more than fit a day of seconds with room to spare.
+priv fn number(text: str) -> Option<u32> {
+    if text.len() == 0 || text.len() > 6 { return .None }
+    let n: u32 = 0
+    for i in 0..text.len() {
+        let c = text.byte(i)
+        if c < 48 || c > 57 { return .None }
+        n = n * 10 + (c - 48).to_u32()
+    }
+    .Some(n)
+}
+
+priv fn speed(text: str, a: Around) -> Said {
+    if text == "" { return .Tell { text: "speed ${bleep.ui.speed_text(a.speed)}" } }
+    let bare = if std.text.ends_with(text, "x") { text[0..text.len() - 1] } else { text }
+    // A time of 1.25 "seconds" is a speed of 125 percent.
+    let percent = (time(bare) ?? 0) / 10
+    if percent < 25 || percent > 200 || percent % 25 != 0 { return wrong("speeds go from 0.25 to 2 in steps of 0.25") }
+    .Do { act: .SpeedTo { percent: percent.to_u32() } }
+}
+
+priv fn volume(text: str, a: Around) -> Said {
+    if text == "" { return .Tell { text: "volume ${a.volume} %" } }
+    let first = text.byte(0)
+    let signed = first == 43 || first == 45
+    let bare = if std.text.ends_with(text, "%") { text[0..text.len() - 1] } else { text }
+    let .Some(n) = number(if signed { bare[1..bare.len()] } else { bare }) else { return wrong("not a volume: $text") }
+    let to = if first == 43 { a.volume.to_i64() + n.to_i64() } else if first == 45 { a.volume.to_i64() - n.to_i64() } else { n.to_i64() }
+    if !signed && to > 100 { return wrong("the volume goes from 0 to 100") }
+    .Do { act: .VolumeTo { percent: std.num.clamp(to, 0, 100).to_u32() } }
+}
+
+priv fn zoom(text: str, a: Around) -> Said {
+    if text == "" { return .Tell { text: "zoom ${a.zoom} %" } }
+    if text == "fit" { return .Do { act: .ZoomReset } }
+    let bare = if std.text.ends_with(text, "%") { text[0..text.len() - 1] } else { text }
+    let n = number(bare) ?? 0
+    if n < 100 || n > 800 { return wrong("the zoom goes from 100 to 800, or fit") }
+    .Do { act: .ZoomTo { percent: n } }
+}
+
+/// Chooses by number, then by the start of a name, then by any part of one.
+priv fn track(text: str, names: Vec<str>, can_be_off: bool) -> Said {
+    let what = if can_be_off { "subtitles" } else { "sound tracks" }
+    if names.len() == 0 { return wrong("this file has no $what") }
+    if text == "" {
+        let list = ""
+        for i in 0..names.len() { list.push("${if i > 0 { "   " } else { "" }}${i + 1} ${names[i]}") }
+        return .Tell { text: list }
+    }
+    if can_be_off && (text == "off" || text == "none" || text == "0") { return .Do { act: .Subtitles { track: -1 } } }
+    let found: Option<u64> = .None
+    if number(text) is .Some(n) {
+        if n >= 1 && n.to_u64() <= names.len() { found = .Some(n.to_u64() - 1) }
+    } else {
+        let word = std.text.lower(text)
+        for i in 0..names.len() { if found is .None && std.text.starts_with(std.text.lower(names[i]), word) { found = .Some(i) } }
+        for i in 0..names.len() { if found is .None && std.text.contains(std.text.lower(names[i]), word) { found = .Some(i) } }
+    }
+    let .Some(i) = found else { return wrong("no $what called $text") }
+    .Do { act: if can_be_off { .Subtitles { track: i.to_i64() } } else { .Sound { track: i } } }
+}
+
+priv fn latin(text: str) -> str {
+    let out = ""
+    for c in text.chars() { out.push(std.text.from_scalar(bleep.keys.latin(c, .None))) }
+    out
+}
+
+/// What to show after the cursor: what the command takes.
+pub fn hint(line: str, mode: bleep.keys.Mode) -> str {
+    let text = std.text.trim(line)
+    if text == "" { return "" }
+    let (word, rest) = split(text)
+    if word == "" || rest != "" { return "" }
+    let c = COMMANDS[find(word, mode) ?? { return "" }]
+    let ending = if c.name.len() > word.len() && std.text.starts_with(c.name, word) && !std.text.ends_with(line, " ") { c.name[word.len()..c.name.len()].clone() } else { "" }
+    if c.takes == "" { ending } else { "$ending  ${c.takes}" }
+}
+
+/// The line being typed.
+pub struct Line {
+    chars: Vec<u32> = [],
+    /// Characters before the cursor.
+    at: u64 = 0,
+    /// Lines run before, oldest first.
+    past: Vec<str> = [],
+    /// Which of them is shown. `past.len()` is the new line.
+    from: u64 = 0,
+    /// What the line was when Tab was first pressed, and how often since.
+    stem: str = "",
+    tabs: u64 = 0,
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub enum Typed { More, Run, Leave }
+
+pub fn Line.text(l: Line) -> str {
+    let out = ""
+    for c in l.chars { out.push(std.text.from_scalar(c)) }
+    out
+}
+
+/// Empties the line and remembers it.
+pub fn Line.take(mut l: Line) -> str {
+    let text = l.text()
+    if text != "" && (l.past.len() == 0 || l.past[l.past.len() - 1] != text) { l.past.push(text.clone()) }
+    l.set("")
+    l.from = l.past.len()
+    text
+}
+
+fn Line.set(mut l: Line, text: str) {
+    l.chars.clear()
+    for c in text.chars() { let code: u32 = c; l.chars.push(code) }
+    l.at = l.chars.len()
+}
+
+/// Edits the line. Leaving with Escape, or by deleting the `:`, runs nothing.
+pub fn Line.key(mut l: Line, ev: terminal.Event, mode: bleep.keys.Mode) -> Typed {
+    let .Key { code, mods, kind, us_key, .. } = ev else { return .More }
+    if kind == terminal.KEY_RELEASE { return .More }
+    let key = code
+    if mods & terminal.MOD_CTRL != 0 {
+        match std.text.from_scalar(bleep.keys.latin(code, us_key)) {
+            "c" | "[" => return .Leave
+            "h" => key = terminal.KEY_BACKSPACE
+            "p" => key = terminal.KEY_UP
+            "n" => key = terminal.KEY_DOWN
+            "b" => key = terminal.KEY_HOME
+            "e" => key = terminal.KEY_END
+            "m" | "j" => key = terminal.KEY_ENTER
+            "u" => { l.cut(0); return .More }
+            "w" => {
+                let to = l.at
+                while to > 0 && l.chars[to - 1] == 32 { to -= 1 }
+                while to > 0 && l.chars[to - 1] != 32 { to -= 1 }
+                l.cut(to)
+                return .More
+            }
+            _ => return .More
+        }
+    }
+    if key == terminal.KEY_TAB { l.complete(mode); return .More }
+    l.tabs = 0
+    if key == terminal.KEY_ENTER { return .Run }
+    if key == terminal.KEY_ESCAPE { return .Leave }
+    if key == terminal.KEY_BACKSPACE {
+        if l.chars.len() == 0 { return .Leave }
+        if l.at > 0 { let to = l.at - 1; l.cut(to) }
+    } else if key == terminal.KEY_DELETE {
+        if l.at < l.chars.len() { l.at += 1; let to = l.at - 1; l.cut(to) }
+    } else if key == terminal.KEY_LEFT { l.at -= std.num.min(l.at, 1) }
+    else if key == terminal.KEY_RIGHT { l.at = std.num.min(l.at + 1, l.chars.len()) }
+    else if key == terminal.KEY_HOME { l.at = 0 }
+    else if key == terminal.KEY_END { l.at = l.chars.len() }
+    else if key == terminal.KEY_UP { if l.from > 0 { l.from -= 1; l.recall() } }
+    else if key == terminal.KEY_DOWN { if l.from < l.past.len() { l.from += 1; l.recall() } }
+    else if key >= 32 && key != 127 && !(key >= 0xE000 && key < 0xF900) && l.chars.len() < 200 {
+        l.chars.insert(l.at, key) ?? {}
+        l.at += 1
+    }
+    .More
+}
+
+fn Line.recall(mut l: Line) {
+    let text = if l.from < l.past.len() { l.past[l.from].clone() } else { "" }
+    l.set(text)
+}
+
+/// Deletes from `to` up to the cursor.
+fn Line.cut(mut l: Line, to: u64) {
+    let left: Vec<u32> = []
+    for i in 0..l.chars.len() { if i < to || i >= l.at { left.push(l.chars[i]) } }
+    l.chars = left
+    l.at = to
+}
+
+/// Puts in the next command that starts with what was typed.
+fn Line.complete(mut l: Line, mode: bleep.keys.Mode) {
+    if l.tabs == 0 { l.stem = std.text.lower(l.text()) }
+    let names: Vec<str> = []
+    for c in COMMANDS { if fits(c, mode) && std.text.starts_with(c.name, l.stem) { names.push(if c.takes == "" { c.name.clone() } else { "${c.name} " }) } }
+    if names.len() == 0 { return }
+    l.set(names[l.tabs % names.len()])
+    l.tabs += 1
+}

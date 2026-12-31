@@ -4,9 +4,10 @@ namespace bleep.media
 test "a film: picture, sound and its default subtitles" {
     provide { std.sys.Host, bleep.av.AvSys, std.mem.Arena } {
         let m = read("bleep/testdata/av1.mkv")?
-        assert m.mode == .Video && m.video == 0 && m.audio == 1 && m.still is .None
+        assert m.mode == .Video && m.video == 0 && m.still is .None
+        assert m.sounds.len() == 1 && m.sounds[0].stream == 1
         assert m.title == "av1.mkv"
-        assert m.tracks.len() == 1 && m.tracks[0].stream == 2
+        assert m.tracks.len() == 1 && m.tracks[0].from.stream == 2 && m.track == -1
     }
 }
 
@@ -20,16 +21,85 @@ test "a song: tags and cover" {
     }
 }
 
-test "a photo is one picture, turned upright" {
+/// Whether the middle of a quarter of `img` has about this color. Quarters: top left, top right,
+/// bottom left, bottom right.
+fn is_color(img: image.Image, quarter: u64, rgb: [u8]) -> bool {
+    let x = img.w.to_u64() * (1 + quarter % 2 * 2) / 4
+    let y = img.h.to_u64() * (1 + quarter / 2 * 2) / 4
+    let at = (y * img.w.to_u64() + x) * 4
+    for k in 0u64..3 { if (img.pixels[at + k] > 128) != (rgb[k] > 128) { return false } }
+    true
+}
+
+const RED: [u8; 3] = [255, 0, 0]
+const GREEN: [u8; 3] = [0, 255, 0]
+const BLUE: [u8; 3] = [0, 0, 255]
+const YELLOW: [u8; 3] = [255, 255, 0]
+
+test "a photo is one picture, turned and mirrored as its note says" {
     provide { std.sys.Host, bleep.av.AvSys, std.mem.Arena } {
-        let m = read("bleep/testdata/photo.jpg")?
-        assert m.mode == .Still
+        // Stored 48x32: red and green above, blue and yellow below.
+        let bytes = std.sys.Fs.read("bleep/testdata/photo.jpg")?
+        let dir = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = dir.join("photo.jpg")?
+        // Where the eight kinds of note put the red and the green quarter.
+        let places: Vec<(u64, u64)> = [(0, 1), (1, 0), (3, 2), (2, 3), (0, 2), (1, 3), (3, 1), (2, 0)]
+        for i in 0u64..8 {
+            bytes[31] = i.to_u8() + 1
+            std.sys.Fs.write(path, bytes.clone())?
+            let m = read(path)?
+            assert m.mode == .Still
+            let .Some(img) = m.still else { assert false; return }
+            assert (img.w, img.h) == if i < 4 { (48u32, 32u32) } else { (32u32, 48u32) }
+            let (red, green) = places[i]
+            assert is_color(img, red, RED) && is_color(img, green, GREEN)
+        }
+    }
+}
+
+test "a photo stored as tiles is whole" {
+    provide { std.sys.Host, bleep.av.AvSys, std.mem.Arena } {
+        let m = read("bleep/testdata/tiles.heic")?
         let .Some(img) = m.still else { assert false; return }
-        // Stored 48x32 with a note to turn it clockwise: red on the left ends up on top.
-        assert img.w == 32 && img.h == 48
-        assert img.pixels[0] > 200 && img.pixels[2] < 60
-        let end = img.pixels.len()
-        assert img.pixels[end - 4] < 60 && img.pixels[end - 2] > 200
+        assert m.mode == .Still && img.w == 1000 && img.h == 700
+        assert is_color(img, 0, RED) && is_color(img, 1, GREEN) && is_color(img, 2, BLUE) && is_color(img, 3, YELLOW)
+    }
+}
+
+test "a drawing is made large enough to zoom into" {
+    provide { std.sys.Host, bleep.av.AvSys, std.mem.Arena } {
+        let dir = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = dir.join("logo.svg")?
+        std.sys.Fs.write(path, std.bytes.of_str("<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"40\" height=\"20\"><rect width=\"20\" height=\"20\" fill=\"red\"/></svg>"))?
+        let m = read(path)?
+        let .Some(img) = m.still else { assert false; return }
+        assert m.mode == .Still && img.w == 4096 && img.h == 2048
+        assert is_color(img, 0, RED) && is_color(img, 2, RED)
+        assert img.pixels[(1024 * 4096 + 3000) * 4 + 3] == 0
+    }
+}
+
+test "a picture next to a song is its cover" {
+    provide { std.sys.Host, bleep.av.AvSys, std.mem.Arena } {
+        let dir = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move dir)
+        let song = dir.join("song.mka")?
+        std.sys.Fs.write(song, std.sys.Fs.read("bleep/testdata/two.mka")?)?
+        assert read(song)?.still is .None
+        std.sys.Fs.write(dir.join("Folder.JPG")?, std.sys.Fs.read("bleep/testdata/photo.jpg")?)?
+        let m = read(song)?
+        let .Some(img) = m.still else { assert false; return }
+        assert m.mode == .Audio && img.w == 32
+    }
+}
+
+test "sound tracks are named, and the default one plays" {
+    provide { std.sys.Host, bleep.av.AvSys, std.mem.Arena } {
+        let m = read("bleep/testdata/two.mka")?
+        assert m.sounds.len() == 2 && m.sound == 1
+        assert m.sounds[0].name == "eng" && m.sounds[1].name == "rus Dub" && m.sounds[1].stream == 1
     }
 }
 

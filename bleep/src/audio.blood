@@ -3,8 +3,8 @@
 /// card's queue full. Runs in a `fork` until `orders` closes.
 namespace bleep.audio
 
-/// Start again at `ms` and `speed` percent, dropping what is queued.
-pub struct Play { ms: i64, speed: u32, gen: u32 }
+/// Start again at `ms` and `speed` percent with sound track `stream`, dropping what is queued.
+pub struct Play { ms: i64, speed: u32, gen: u32, stream: i32 }
 
 pub enum Note {
     /// Media time `ms` is frame `at` on the `AudioSys.played` scale.
@@ -13,7 +13,12 @@ pub enum Note {
     Ended { gen: u32, at: u64 },
 }
 
-pub struct Job { path: str, stream: i32 }
+pub struct Job {
+    path: str,
+    stream: i32,
+    /// Open the sound card first. Without one there is no sound, and `notes` closes.
+    opens: bool,
+}
 
 /// How often a full queue is tried again.
 const RETRY_NS: u64 = 10_000_000
@@ -21,9 +26,11 @@ const RETRY_NS: u64 = 10_000_000
 pub fn run(job: Job, orders: std.sync.Channel<Play>, notes: std.sync.Channel<Note>)
     needs { bleep.av.AvSys, bleep.sound.AudioSys, std.mem.Arena }
 {
+    if job.opens && bleep.sound.AudioSys.open(bleep.sound.RATE, bleep.sound.RING_FRAMES) != 0 { return }
     let f = bleep.av.open(job.path) ?? { return }
     defer bleep.av.AvSys.close(f)
-    let .Some(d) = bleep.av.AvSys.decoder(f, job.stream) else { return }
+    let stream = job.stream
+    let .Some(d) = bleep.av.AvSys.decoder(f, stream) else { return }
     defer bleep.av.AvSys.decoder_free(d)
     let .Some(p) = bleep.av.AvSys.packet_alloc() else { return }
     defer bleep.av.AvSys.packet_free(p)
@@ -31,7 +38,7 @@ pub fn run(job: Job, orders: std.sync.Channel<Play>, notes: std.sync.Channel<Not
     defer bleep.av.AvSys.frame_free(fr)
     let tempo: Option<bleep.av.Tempo> = .None
     defer { if tempo is .Some(t) { bleep.av.AvSys.tempo_free(t) } }
-    bleep.av.AvSys.keep(f, job.stream, job.stream)
+    bleep.av.AvSys.keep(f, stream, stream)
 
     let play = orders.recv() catch { _ => { return } }
     let next: Option<Play> = .None
@@ -39,6 +46,12 @@ pub fn run(job: Job, orders: std.sync.Channel<Play>, notes: std.sync.Channel<Not
         // One round per order: find the place, then feed the card until the end or the next order.
         while orders.try_recv() is .Ok(newer) { play = newer }
         let at = bleep.sound.AudioSys.flush()
+        if play.stream != stream && bleep.av.AvSys.decoder(f, play.stream) is .Some(other) {
+            bleep.av.AvSys.decoder_free(d)
+            d = other
+            stream = play.stream
+            bleep.av.AvSys.keep(f, stream, stream)
+        }
         let _ = bleep.av.AvSys.seek(f, play.ms)
         bleep.av.AvSys.decoder_flush(d)
         if tempo is .Some(t) { bleep.av.AvSys.tempo_free(t) }
@@ -48,16 +61,16 @@ pub fn run(job: Job, orders: std.sync.Channel<Play>, notes: std.sync.Channel<Not
         let eof = false
         while !eof && next is .None {
             eof = bleep.av.AvSys.read_packet(f, p) < 0
-            if eof || bleep.av.AvSys.packet_stream(p) == job.stream {
+            if eof || bleep.av.AvSys.packet_stream(p) == stream {
                 let sent = bleep.av.AvSys.send_packet(d, if eof { .None } else { .Some(p) })
                 while sent >= 0 && next is .None && bleep.av.AvSys.receive_frame(d, fr) >= 0 {
-                    let ms = bleep.av.AvSys.frame_ms(f, job.stream, fr)
-                    if tempo is .None && ms >= 0 && ms + bleep.av.AvSys.frame_len_ms(f, job.stream, fr) <= play.ms { continue }
+                    let ms = bleep.av.AvSys.frame_ms(f, stream, fr)
+                    if tempo is .None && ms >= 0 && ms + bleep.av.AvSys.frame_len_ms(f, stream, fr) <= play.ms { continue }
                     if tempo is .None {
                         tempo = bleep.av.AvSys.tempo(fr, play.speed)
                         // Sound that starts later than asked is led in by silence.
                         let gap = ms - play.ms
-                        let _ = notes.send(.Started { gen: play.gen, ms: if ms < 0 { play.ms } else { std.num.min(ms, play.ms) }, at })
+                        let _ = notes.send(.Started { gen: play.gen, ms: lead_ms(play.speed) + if ms < 0 { play.ms } else { std.num.min(ms, play.ms) }, at })
                         if gap > 0 { next = queue(silence(gap, play.speed).view_of(), orders) }
                         if next is .Some(_) { break }
                     }
@@ -81,6 +94,9 @@ pub fn run(job: Job, orders: std.sync.Channel<Play>, notes: std.sync.Channel<Not
         if next is .Some(n) { if n.gen == CLOSED { return } else { play = n } }
     }
 }
+
+/// How far ahead `atempo` lets sound out, in the file's time. A quarter takes two of them.
+pub fn lead_ms(speed: u32) -> i64 { if speed == 100 { 0 } else if speed >= 50 { 21 } else { 32 } }
 
 /// Stands for an order when there will be no more.
 const CLOSED: u32 = 0xFFFF_FFFF
@@ -110,7 +126,7 @@ priv fn queue(samples: [f32], orders: std.sync.Channel<Play>) -> Option<Play> ne
         match orders.recv_timeout(wait) {
             .Ok(play) => return .Some(play)
             .Err(.Timeout) => {}
-            .Err(.Closed) => return .Some(Play { ms: 0, speed: 100, gen: CLOSED })
+            .Err(.Closed) => return .Some(Play { ms: 0, speed: 100, gen: CLOSED, stream: -1 })
         }
     }
     .None

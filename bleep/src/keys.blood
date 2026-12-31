@@ -1,70 +1,143 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-/// What each key does.
+/// What each key does. The keys are vi's: a number before one repeats it, `gg`, `G`, `0`, `$` and
+/// `50%` go places, and `:` opens the command line in `command.blood`.
 namespace bleep.keys
 
 @derive(Copy, std.Eq, std.Show)
 pub enum Mode { Still, Animation, Audio, Video }
 
 @derive(Copy, std.Eq, std.Show)
+pub enum Help { Off, Keys, Commands }
+
+@derive(Copy, std.Eq, std.Show)
 pub enum Act {
-    None, Quit, Pause, Mute, Help, NextSubtitles, SpeedReset, ZoomReset,
+    None, Quit, NextSubtitles, NextSound, ZoomReset, Info,
+    /// Opens the command line.
+    Command,
+    Help { page: Help },
+    /// Pauses or goes on, whichever it is not doing.
+    Pause,
+    PauseTo { on: bool },
+    Mute,
+    MuteTo { on: bool },
     SeekBy { ms: i64 },
-    /// Tenths of the length, 10 for the very end.
-    SeekTo { tenths: i64 },
+    SeekTo { ms: i64 },
+    /// 100 is the very end.
+    SeekPercent { percent: i64 },
+    /// In steps of 5.
     Volume { by: i32 },
+    VolumeTo { percent: u32 },
+    /// In steps of 25.
     Speed { by: i32 },
+    SpeedTo { percent: u32 },
+    /// Index into the file's subtitles, -1 for none.
+    Subtitles { track: i64 },
+    Sound { track: u64 },
     Zoom { by: i32 },
+    ZoomTo { percent: u32 },
     /// Steps right and down.
     Pan { x: i32, y: i32 },
 }
 
-/// `g_before` says the last key was a lone `g`.
-pub fn act(ev: terminal.Event, mode: Mode, mut g_before: bool) -> Act {
+/// The start of a command that needs more keys: a number, `g` or `Z`.
+@derive(Copy, std.Eq, std.Show)
+pub struct Pending { count: Option<u32> = .None, key: u32 = 0 }
+
+/// What was typed so far, as vi shows it in the corner.
+pub fn Pending.text(p: Pending) -> str {
+    let number = if p.count is .Some(n) { "$n" } else { "" }
+    if p.key == 0 { number } else { "$number${std.text.from_scalar(p.key)}" }
+}
+
+const MOST: u32 = 99_999
+/// More steps than any picture has.
+const FAR: i32 = 1000
+
+pub fn act(ev: terminal.Event, mode: Mode, mut pending: Pending) -> Act {
     let .Key { code, mods, kind, us_key, .. } = ev else { return .None }
     if kind == terminal.KEY_RELEASE { return .None }
     let key = latin(code, us_key)
-    if mods & terminal.MOD_CTRL != 0 { return if key == 'c' { .Quit } else { .None } }
-    let second_g = g_before
-    g_before = false
+    let had = pending
+    pending = Pending {}
+    if mods & terminal.MOD_CTRL != 0 { return control(key, had, mode) }
+    if key >= 48 && key < 58 && (key != 48 || had.count is .Some(_)) && had.key == 0 {
+        pending.count = .Some(std.num.min((had.count ?? 0) * 10 + (key - 48), MOST))
+        return .None
+    }
+    let n = (had.count ?? 1).to_i32()
     let picture = mode == .Still
     let plays = mode == .Audio || mode == .Video
-    if key == terminal.KEY_LEFT { return sideways(picture, plays, -1) }
-    if key == terminal.KEY_RIGHT { return sideways(picture, plays, 1) }
-    if key == terminal.KEY_UP { return upward(picture, plays, 1) }
-    if key == terminal.KEY_DOWN { return upward(picture, plays, -1) }
+    if key == terminal.KEY_LEFT { return sideways(picture, plays, -n) }
+    if key == terminal.KEY_RIGHT { return sideways(picture, plays, n) }
+    if key == terminal.KEY_UP { return upward(picture, plays, n) }
+    if key == terminal.KEY_DOWN { return upward(picture, plays, -n) }
+    if key < 32 || key == 127 { return .None }
     let c = std.text.from_scalar(key)
+    if had.key != 0 {
+        return match "${std.text.from_scalar(had.key)}$c" {
+            "ZZ" | "ZQ" => .Quit
+            "gg" => if picture { .Pan { x: 0, y: -FAR } } else if plays { .SeekTo { ms: (had.count ?? 0).to_i64() * 1000 } } else { .None }
+            _ => .None
+        }
+    }
     match c {
         "q" => .Quit
-        "?" => .Help
-        "h" => sideways(picture, plays, -1)
-        "l" => sideways(picture, plays, 1)
-        "k" => upward(picture, plays, 1)
-        "j" => upward(picture, plays, -1)
-        "+" => if picture { .Zoom { by: 1 } } else { .None }
-        "-" => if picture { .Zoom { by: -1 } } else { .None }
-        "=" => if picture { .ZoomReset } else { .SpeedReset }
-        "0" | "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" => {
-            if plays { .SeekTo { tenths: key.to_i64() - 48 } } else { .None }
-        }
-        " " => if picture { .None } else { .Pause }
-        "[" => if picture { .None } else { .Speed { by: -1 } }
-        "]" => if picture { .None } else { .Speed { by: 1 } }
-        _ => if plays { playing(c, mode, second_g, mut g_before) } else { .None }
+        ":" => .Command
+        "?" => .Help { page: .Keys }
+        "i" => .Info
+        "g" | "Z" => { pending = Pending { count: had.count, key }; .None }
+        "h" => sideways(picture, plays, -n)
+        "l" => sideways(picture, plays, n)
+        "k" => upward(picture, plays, n)
+        "j" => upward(picture, plays, -n)
+        _ => if picture { looking(c, n) } else { playing(c, had.count, mode, plays) }
     }
 }
 
-priv fn playing(c: str, mode: Mode, second_g: bool, mut g_before: bool) -> Act {
+priv fn control(key: u32, had: Pending, mode: Mode) -> Act {
+    if key == 'c' { return .Quit }
+    if mode != .Audio && mode != .Video { return .None }
+    let n = (had.count ?? 1).to_i64()
+    match std.text.from_scalar(key) {
+        "f" => .SeekBy { ms: n * 60_000 }
+        "b" => .SeekBy { ms: -n * 60_000 }
+        "d" => .SeekBy { ms: n * 30_000 }
+        "u" => .SeekBy { ms: -n * 30_000 }
+        _ => .None
+    }
+}
+
+priv fn looking(c: str, n: i32) -> Act {
     match c {
-        "H" => .SeekBy { ms: -60_000 }
-        "L" => .SeekBy { ms: 60_000 }
+        "+" => .Zoom { by: n }
+        "-" => .Zoom { by: -n }
+        "=" => .ZoomReset
+        "0" => .Pan { x: -FAR, y: 0 }
+        "$" => .Pan { x: FAR, y: 0 }
+        "G" => .Pan { x: 0, y: FAR }
+        _ => .None
+    }
+}
+
+priv fn playing(c: str, count: Option<u32>, mode: Mode, plays: bool) -> Act {
+    let n = (count ?? 1).to_i32()
+    match c {
+        " " => return .Pause
+        "[" => return .Speed { by: -n }
+        "]" => return .Speed { by: n }
+        "=" => return .SpeedTo { percent: 100 }
+        _ => if !plays { return .None }
+    }
+    match c {
+        "H" => .SeekBy { ms: -60_000 * n.to_i64() }
+        "L" => .SeekBy { ms: 60_000 * n.to_i64() }
+        "0" => .SeekTo { ms: 0 }
+        "$" => .SeekPercent { percent: 100 }
+        "%" => if count is .Some(p) { .SeekPercent { percent: std.num.min(p, 100).to_i64() } } else { .None }
+        "G" => if count is .Some(s) { .SeekTo { ms: s.to_i64() * 1000 } } else { .SeekPercent { percent: 100 } }
         "m" => .Mute
+        "a" => .NextSound
         "s" => if mode == .Video { .NextSubtitles } else { .None }
-        "G" => .SeekTo { tenths: 10 }
-        "g" => {
-            if second_g { return .SeekTo { tenths: 0 } }
-            g_before = true
-            .None
-        }
         _ => .None
     }
 }
@@ -82,7 +155,7 @@ const ENGLISH: str = "qwertyuiop[]asdfghjkl;'zxcvbnm,.QWERTYUIOP{}ASDFGHJKL:\"ZX
 
 /// The Latin character on the pressed key, so commands work in any keyboard layout. Terminals
 /// that do not report the key's place are covered for Russian.
-priv fn latin(code: u32, us_key: Option<u32>) -> u32 {
+pub fn latin(code: u32, us_key: Option<u32>) -> u32 {
     if code < 128 || (code >= 0xE000 && code < 0xF900) { return code }
     let at: u64 = 0
     for c in RUSSIAN.chars() {
@@ -92,25 +165,34 @@ priv fn latin(code: u32, us_key: Option<u32>) -> u32 {
     us_key ?? code
 }
 
-pub const HELP: [(str, str); 12] = [
+pub const HELP: [(str, str); 18] = [
     ("h l", "back / forward 5 s"),
+    ("^u ^d", "back / forward 30 s"),
     ("H L", "back / forward 60 s"),
+    ("5l", "a number repeats: 25 s"),
+    ("0 $", "start / end, also gg G"),
+    ("30%", "jump to 30 %"),
+    ("90G", "jump to second 90"),
     ("j k", "quieter / louder"),
     ("m", "mute"),
     ("space", "pause"),
     ("[ ]", "slower / faster"),
     ("=", "normal speed"),
-    ("0-9", "jump to 0-90 %"),
-    ("gg G", "start / end"),
+    ("a", "next sound track"),
     ("s", "next subtitles"),
+    ("i", "about the file"),
+    (":", "type a command, :help"),
     ("?", "this help"),
-    ("q", "quit"),
+    ("q", "quit, also ZZ"),
 ]
 
-pub const PICTURE_HELP: [(str, str); 5] = [
+pub const PICTURE_HELP: [(str, str); 8] = [
     ("+ -", "zoom in / out"),
     ("h j k l", "move around"),
+    ("0 $ gg G", "go to an edge"),
     ("=", "fit the screen"),
+    ("i", "about the file"),
+    (":", "type a command, :help"),
     ("?", "this help"),
-    ("q", "quit"),
+    ("q", "quit, also ZZ"),
 ]

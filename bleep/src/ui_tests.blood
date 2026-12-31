@@ -4,7 +4,8 @@ namespace bleep.ui
 fn scene() -> Scene {
     Scene {
         mode: .Video, title: "film.mkv", artist: "", album: "", position_ms: 65_000, duration_ms: .Some(130_000),
-        paused: false, speed: 125, volume: 80, muted: false, subtitles: "ru", lines: [], zoom: 100, help: false,
+        paused: false, speed: 125, volume: 80, muted: false, sound: "", subtitles: "ru", lines: [], zoom: 100,
+        help: .Off, pending: "", command: .None, message: "", is_error: false, about: [],
     }
 }
 
@@ -52,7 +53,8 @@ test "nothing breaks in a tiny window" {
             for mode in [bleep.keys.Mode.Video, .Audio, .Still] {
                 let s = scene()
                 s.mode = mode
-                s.help = true
+                s.help = .Keys
+                s.command = .Some(Command { text: "speed 1.5", cursor: 9, hint: "" })
                 s.lines = [[bleep.subs.Span { text: "some words", italic: false, bold: false }]]
                 paint(mut g, s)
             }
