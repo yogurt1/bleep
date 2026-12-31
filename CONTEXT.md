@@ -332,7 +332,7 @@ Apple M3 Max, macOS 27.3, Blood 0.0.28, FFmpeg 9.1. Машина во время
 
 ## Ролик
 
-`video/bleep-promo/` это фильм для bloodshot, 54 секунды. Как он устроен и как его пересобрать, написано в `video/bleep-promo/README.md`. Полный файл `video/bleep-promo.mp4` в Git не идёт, в README проекта показываем `docs/promo.mp4`.
+`video/bleep-promo/` это фильм для bloodshot, 54 секунды. Как он устроен и как его пересобрать, написано в `video/bleep-promo/README.md`. Полный файл `video/bleep-promo.mp4` в Git не идёт, в README проекта показываем `docs/promo.mp4`. Из репозитория GitHub видео не проигрывает, поэтому файл загружен как вложение через `gh api`, и в README стоит его адрес. После замены ролика его надо загрузить заново.
 
 ## Грабли
 

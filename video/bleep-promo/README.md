@@ -2,11 +2,18 @@
 
 53.8 seconds, 1920×1080, 60 fps. The picture, the music and the sound effects are made by code: a [Bloodshot](https://github.com/anomalyco/bloodshot) film in the Blood language. Everything on the screens inside the film is the real `bleep`, recorded while the same keys were pressed.
 
-The result is `../bleep-promo.mp4`, which is too large for Git. `docs/promo.mp4` is made from it. GitHub plays no video from the repository, so the README shows a picture that links to it. To get a player there, drop the file into the editor on github.com. It has to be under 10 MB:
+The result is `../bleep-promo.mp4`, which is too large for Git. `docs/promo.mp4` is made from it. It has to be under 10 MB:
 
 ```sh
 ffmpeg -i video/bleep-promo.mp4 -c:v libx264 -preset veryslow -tune animation -b:v 1240k -pass 1 -an -f null /dev/null
 ffmpeg -i video/bleep-promo.mp4 -c:v libx264 -preset veryslow -tune animation -b:v 1240k -maxrate 6M -bufsize 8M -pass 2 -c:a aac -b:a 128k -movflags +faststart docs/promo.mp4
+```
+
+GitHub plays no video from the repository, only one uploaded as an attachment. This uploads it and prints the address. The address goes into the README on a line of its own. It is the request that `gh issue create --attach` makes, without the issue:
+
+```sh
+gh api -X POST "https://uploads.github.com/user-attachments/assets?name=bleep-promo.mp4&content_type=video%2Fmp4&repository_id=$(gh api repos/yogurt1/bleep --jq .id)" \
+  -H 'Content-Type: application/octet-stream' --input docs/promo.mp4 --jq .url
 ```
 
 ## Render

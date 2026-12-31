@@ -1,6 +1,6 @@
 # bleep
 
-[![The promo film](docs/promo.jpg)](docs/promo.mp4)
+https://github.com/user-attachments/assets/4b91cf95-caa4-4006-80fb-ab183129384f
 
 54 seconds, starring a terminal. Turn the sound on.
 
