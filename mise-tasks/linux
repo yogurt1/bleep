@@ -1,0 +1,25 @@
+#!/usr/bin/env bash
+#MISE description="Build and test bleep on Linux, in Docker"
+#USAGE arg "[arch]" help="arm64 or amd64, this machine's own by default" {
+#USAGE   choices "arm64" "amd64"
+#USAGE }
+#USAGE flag "--cpus <cpus>" help="How many cores the container may use" default="4"
+# The sources are mounted read-only. What was built stays in the volume bleep-ARCH, so the
+# next run only builds what has changed.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+
+arch=${usage_arch:-$(docker version --format '{{.Server.Arch}}')}
+docker build --quiet --platform "linux/$arch" --tag "bleep-linux:$arch" .
+docker run --rm --init --platform "linux/$arch" --cpus "${usage_cpus:-4}" --env JOBS="${usage_cpus:-4}" \
+    --volume "$PWD:/src:ro" --volume "bleep-$arch:/work" "bleep-linux:$arch" bash -euo pipefail -c '
+    rsync -a --delete --exclude .git --exclude .blood --exclude bleep/vendor/libs \
+        --exclude "third_party/*/" /src/ /work/
+    mise run deps
+    mise exec -- blood pkg fetch
+    mise exec -- blood check
+    pulseaudio --daemonize=yes --exit-idle-time=-1 --log-target=null 2>/dev/null
+    pactl load-module module-null-sink sink_name=null rate=48000 >/dev/null
+    mise exec -- blood test
+    mise run e2e
+'

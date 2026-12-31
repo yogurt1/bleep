@@ -1,0 +1,3 @@
+# The image takes only the list of tools. The sources are mounted when it runs.
+*
+!.config/mise.toml
