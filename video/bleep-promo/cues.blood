@@ -1,0 +1,86 @@
+/// The cut list, in beats of 125 BPM. Picture, voices and sound read the same numbers.
+namespace bloodshot.bleep_promo
+
+/// The word that nobody hears.
+priv const OOPS: u64 = 20
+priv const BARS: u64 = 22
+priv const LOGO: u64 = 24
+priv const TITLE: u64 = 28
+priv const FILMS: u64 = 32
+priv const SONGS: u64 = 40
+priv const PHOTOS: u64 = 44
+priv const HANDS: u64 = 48
+priv const SPEED: u64 = 56
+priv const TYPE: u64 = 64
+priv const BLOCKS: u64 = 72
+priv const BIG: u64 = 77
+priv const NO: u64 = 80
+priv const OPEN: u64 = 88
+priv const WRITTEN: u64 = 92
+priv const QUIT: u64 = 96
+priv const END: u64 = 104
+priv const LAST: u64 = 112
+
+/// A piece of a recording: where it is there, and when it starts in the film.
+@derive(Copy)
+priv struct Phrase { from: u64, to: u64, at: u64 }
+
+priv fn ms(n: u64) -> u64 { bloodshot.ms(n) }
+
+/// What the terminal says. The fifth word of the last phrase falls on `OOPS`.
+priv fn lines() -> [Phrase; 6] {
+    [
+        Phrase { from: ms(0), to: ms(1800), at: ms(1300) },
+        Phrase { from: ms(1900), to: ms(3130), at: ms(3330) },
+        Phrase { from: ms(3160), to: ms(4110), at: ms(4640) },
+        Phrase { from: ms(4280), to: ms(5150), at: ms(5480) },
+        Phrase { from: ms(5260), to: ms(7560), at: ms(6390) },
+        Phrase { from: ms(7640), to: ms(9740), at: ms(8700) },
+    ]
+}
+/// How long the censor's tone is.
+priv const TONE_MS: u64 = 470
+
+priv struct Line { from: u64, to: u64, text: str }
+
+/// The same as subtitles.
+priv fn spoken(i: u64) -> Line {
+    match i {
+        0 => Line { from: ms(1300), to: ms(3120), text: "Hi, I'm a terminal." }
+        1 => Line { from: ms(3330), to: ms(4560), text: "I show text." }
+        2 => Line { from: ms(4640), to: ms(5480), text: "All day," }
+        3 => Line { from: ms(5480), to: ms(6340), text: "every day." }
+        4 => Line { from: ms(6400), to: ms(8700), text: "And the one time you want to watch a video," }
+        _ => Line { from: ms(8700), to: beat(BARS), text: "you open another        window!" }
+    }
+}
+
+/// Every quick move that is meant: the bars that uncover a headline, windows that come in, keys.
+priv fn whip_list() -> Vec<bloodshot.Span> {
+    let out: Vec<bloodshot.Span> = []
+    let add: Vec<(u64, u64)> = [
+        (OOPS * 2, 300), (LOGO * 2, 560), (TITLE * 2, 320), (TITLE * 2 + 2, 320), (TITLE * 2 + 4, 320), (TITLE * 2 + 6, 320), (FILMS * 2, 760), (SONGS * 2, 760), (PHOTOS * 2, 760)
+        (HANDS * 2, 900), (SPEED * 2, 480), (TYPE * 2, 760), (BLOCKS * 2, 560), (BLOCKS * 2 + 4, 400), (BIG * 2, 320), (BIG * 2 + 2, 320), (NO * 2, 320), (NO * 2 + 5, 320)
+        (NO * 2 + 12, 160), (NO * 2 + 14, 320), (OPEN * 2, 320), (OPEN * 2 + 2, 320), (WRITTEN * 2, 320), (WRITTEN * 2 + 2, 320), (QUIT * 2, 320), (QUIT * 2 + 4, 320), (QUIT * 2 + 6, 320)
+        (QUIT * 2 + 12, 460), (END * 2, 900)
+    ]
+    for i in 0..add.len() { let from = half(add[i].0); out.push(bloodshot.Span { start_ns: from, end_ns: from + ms(add[i].1) }) }
+    for i in 1..11 { let from = half(SPEED * 2 + STEPS[i].0) - ms(20); out.push(bloodshot.Span { start_ns: from, end_ns: from + ms(260) }) }
+    for i in 0..11 { let from = half(HANDS * 2 + STROKES[i].0) - ms(30); out.push(bloodshot.Span { start_ns: from, end_ns: from + ms(180) }) }
+    out
+}
+
+priv fn cut_list() -> Vec<u64> {
+    let out: Vec<u64> = []
+    let all: [u64; 17] = [BARS, LOGO, TITLE, FILMS, SONGS, PHOTOS, HANDS, SPEED, TYPE, BLOCKS, BIG, NO, OPEN, WRITTEN, QUIT, END, OOPS]
+    for i in 0..17 { out.push(beat(all[i])) }
+    // Subtitles switch in one frame, on purpose.
+    for i in 0..6 { let l = spoken(i); out.push(l.from); out.push(l.to) }
+    // So do the shell and the player, the typed lines, and the word that is covered.
+    out.push(beat(FILMS + 2))
+    for i in 0..3 { out.push(beat(TYPE) + half(TYPED[i].1)); out.push(beat(TYPE) + half(TYPED[i].2)) }
+    for i in 0..3 { out.push(beat(QUIT + 5) + half(i)) }
+    out.push(beat(NO + 5))
+    out.sort()
+    out
+}

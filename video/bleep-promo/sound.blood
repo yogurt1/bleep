@@ -1,0 +1,223 @@
+/// Voices, score and effects, on the same beats as the picture.
+/// The score is bleep techno: a deep bass, a drum machine, and test tones for a tune.
+namespace bloodshot.bleep_promo
+
+priv fn wav(name: str) -> audio.Buffer needs { std.sys.Fs } fails { bloodshot.Error } {
+    let raw = try { std.sys.Fs.read("${DIR}${name}.wav")? } catch { _ => fail bloodshot.err(bloodshot.ErrorKind.Audio, "no recording $name") }
+    bloodshot.decode_wav(raw)?
+}
+
+/// The censor: 1000 Hz, and nothing else.
+priv fn tone(len_ms: u64) -> audio.Buffer {
+    let n = len_ms * 48
+    let out: Vec<f32> = []
+    for i in 0..n {
+        let edge = std.num.min<f32>(std.num.min(i, n - i).to_f32() / 144.0, 1.0)
+        let s = 0.5 * edge * std.f32.sin(6.2831853 * ((i % 48).to_f32() / 48.0))
+        out.push(s)
+        out.push(s)
+    }
+    audio.Buffer { samples: out, sample_rate: 48000u32 }
+}
+
+/// The narrator, phrase by phrase: milliseconds in the recording, half beats and milliseconds in the film.
+priv fn narrator_lines() -> Vec<Phrase> {
+    let out: Vec<Phrase> = []
+    let add: Vec<(u64, u64, u64, u64)> = [
+        (0, 500, LOGO * 2, 30),
+        (570, 2950, TITLE * 2 - 1, 0),
+        (3300, 4320, FILMS * 2, 60),
+        (4560, 5520, SONGS * 2, 40),
+        (6240, 7280, PHOTOS * 2, 40),
+        (7580, 9720, HANDS * 2, 60),
+        (9900, 11360, SPEED * 2, 40),
+        (11580, 12680, SPEED * 2 + 8, 0),
+        (12760, 14760, TYPE * 2, 60),
+        (14900, 16040, BLOCKS * 2, 20),
+        (16240, 17420, BLOCKS * 2 + 4, 40),
+        (17680, 18740, NO * 2, 40),
+        (18940, 20160, NO * 2 + 5, 40),
+        // The word between these two is covered.
+        (20480, 20905, NO * 2 + 10, 53),
+        (21365, 22060, NO * 2 + 12, 445),
+        (22540, 23700, OPEN * 2, 60),
+        (24120, 25840, WRITTEN * 2, 40),
+        (26180, 27120, QUIT * 2, 40),
+        (27240, 28440, QUIT * 2 + 4, 60),
+    ]
+    for i in 0..add.len() { let a = add[i]; out.push(Phrase { from: ms(a.0), to: ms(a.1), at: half(a.2) + ms(a.3) }) }
+    out
+}
+
+priv fn sub(open: f32) -> audio.ReeseTone {
+    audio.ReeseTone { cutoff_hz: lerp(150.0, 620.0, open), resonance: 0.30, grit: lerp(0.2, 0.55, open), detune_cents: 12.0, interval_st: 0.0, pair_b_mix: 0.12, reese_mix: lerp(0.14, 0.42, open), sub_mix: 0.62, env_amt: 1.1 }
+}
+
+priv fn score() -> audio.Buffer {
+    let sc = audio.Score.new(audio.Groove.straight(125.0).with_seed(1000), audio.Key.minor(11u8), beat(LAST))
+    let kit = audio.Rack.braun_kit().punch(0.95).grit(0.35)
+    let low = audio.Rack.warm_analog_sub().grit(0.35)
+    sc.sidechain_pump_db(-7.0)
+    sc.space(1.7, 18.0, 0.55, 0.7)
+
+    // The cold open: a room, a tube that hums, a clock.
+    sc.reese(low, 1u32, 3u32, "1~~~~~~~~~~~~~~~", "4~~~~~~~~~~~~~~~", 1, 40.0, sub(0.0))
+    sc.reese(low, 4u32, 4u32, "1~~~~~~~6~~~~~~~", "5~~~~~~~6~~~~~~~", 1, 90.0, sub(0.1))
+    sc.reese(low, 5u32, 5u32, "4~~~~~~~5~~~~~..", "7~~~~~~~8~~~~~..", 1, 90.0, sub(0.25))
+    sc.drums(kit, .Rim, 3u32, 3u32, "....x.......x...", "....4.......4...")
+    sc.drums(kit, .Rim, 4u32, 4u32, "....x.......x.x.", "....5.......5.4.")
+    sc.drums(kit, .ClosedHat, 4u32, 5u32, "..x...x...x...x.", "..3...4...3...4.")
+    sc.drums(kit, .Kick, 5u32, 5u32, "x...x...x.x.....", "7...8...9.a.....")
+    sc.riser_ns(audio.Rack.tension_riser(), beat(16), beat(OOPS) - ms(150), -17.0)
+
+    // The name, then the machine starts.
+    sc.drums(kit, .Kick, 7u32, 7u32, "X.........x.x.xx", "f.........a.b.cd")
+    sc.drums(kit, .Clap, 7u32, 7u32, "............x.xx", "............7.9b")
+
+    let line_a = "1.1...1.1..1..3."
+    let line_b = "1.1...1.6..6..5."
+    let full: [u32; 11] = [8u32, 9u32, 10u32, 11u32, 12u32, 17u32, 18u32, 19u32, 20u32, 23u32, 24u32]
+    for i in 0..11 {
+        let bar = full[i]
+        let last = bar == 10u32 || bar == 12u32 || bar == 18u32 || bar == 24u32
+        sc.drums(kit, .Kick, bar, bar, if last { "X...X...X...X.xx" } else { "X...X...X...X..." }, if last { "f...f...f...f.9c" } else { "f...f...f...f..." })
+        sc.drums(kit, .Clap, bar, bar, if last { "....x.......x..x" } else { "....x.......x..." }, if last { "....b.......c..8" } else { "....b.......c..." })
+        sc.drums(kit, .OpenHat, bar, bar, "..x...x...x...x.", "..7...8...7...8.")
+        if bar >= 9u32 { sc.drums(kit, .ClosedHat, bar, bar, "x.xxx.xxx.xxx.xx", "5.364.365.364.36") }
+        sc.reese(low, bar, bar, if bar % 2u32 == 0u32 { line_a } else { line_b }, "d.b...c.d..b..c.", 1, 24.0, sub(if bar < 11u32 { 0.35 } else if bar < 20u32 { 0.55 } else { 0.8 }))
+    }
+    // Test tones: the tune.
+    let tune: [u32; 7] = [9u32, 10u32, 11u32, 12u32, 17u32, 23u32, 24u32]
+    for i in 0..7 {
+        let bar = tune[i]
+        sc.chip(.Triangle, .Duty50, bar, bar, if bar % 2u32 == 1u32 { "1..1..5...4.3..." } else { "1..1..5...7.8..." }, if bar >= 23u32 { "a..8..a...9.a..." } else { "8..6..8...7.8..." }, 5)
+        sc.chip(.Triangle, .Duty50, bar, bar, "........1..1..5.", "........3..2..3.", 6)
+    }
+    // Hands: the keys play, the machine only keeps time.
+    sc.drums(kit, .Kick, 13u32, 14u32, "X.....x...x.....", "e.....9...a.....")
+    sc.drums(kit, .Rim, 13u32, 14u32, "....x..x....x...", "....7..5....7...")
+    sc.drums(kit, .ClosedHat, 13u32, 14u32, "x.x.x.x.x.x.x.x.", "5.3.5.3.5.3.5.3.")
+    sc.reese(low, 13u32, 13u32, "1~~~~~~.1~~.3~~.", "b~~~~~~.a~~.b~~.", 1, 60.0, sub(0.3))
+    sc.reese(low, 14u32, 14u32, "4~~~~~~.4~~.5~~.", "b~~~~~~.a~~.b~~.", 1, 60.0, sub(0.3))
+    // Speed: it nearly stops, then runs away.
+    sc.drums(kit, .Kick, 15u32, 15u32, "X...X.....X.....", "f...c.....8.....")
+    sc.reese(low, 15u32, 15u32, "1~~~~~~~~~~~~~~~", "c~~~~~~~~~~~~~~~", 1, 300.0, sub(0.15))
+    sc.drums(kit, .Kick, 16u32, 16u32, "X...X...X.X.xxxx", "9...a...b.b.cdef")
+    sc.drums(kit, .Clap, 16u32, 16u32, "x...x.x.xxxxxxxx", "4...5.5.67789abc")
+    sc.drums(kit, .ClosedHat, 16u32, 16u32, "x.x.x.x.xxxxxxxx", "5.5.6.6.77889999")
+    sc.reese(low, 16u32, 16u32, "1.1.3.3.4.4.5555", "9.9.a.a.b.b.cccd", 1, 0.0, sub(0.6))
+    // No graphics: an old console plays the same tune.
+    sc.chip(.Pulse, .Duty25, 19u32, 20u32, "1.5.8.5.1.5.7.5.", "9.7.9.7.9.7.9.7.", 4)
+    sc.chip(.Pulse, .Duty12, 19u32, 19u32, "1..1..5...7.8...", "8..6..8...7.8...", 5)
+    // No, no, no: three blows and air.
+    sc.drums(kit, .Kick, 21u32, 21u32, "X.........X.....", "f.........f.....")
+    sc.drums(kit, .Kick, 22u32, 22u32, "....X.......X.xx", "....f.......c.9b")
+    sc.drums(kit, .ClosedHat, 21u32, 21u32, "..x.x.x...x.x.x.", "..5.4.5...5.4.5.")
+    sc.reese(low, 21u32, 21u32, "1~~~~~~...6~~~~~", "e~~~~~~...e~~~~~", 1, 40.0, sub(0.7))
+    sc.reese(low, 22u32, 22u32, "....5~~.........", "....d~~.........", 1, 40.0, sub(0.7))
+    // You can quit: it winds down, and the plug is pulled.
+    sc.drums(kit, .Kick, 25u32, 25u32, "X...X...X...X...", "f...d...c...b...")
+    sc.drums(kit, .OpenHat, 25u32, 25u32, "..x...x...x.....", "..7...6...5.....")
+    sc.reese(low, 25u32, 25u32, "1~~~~~~~6~~~~~~~", "c~~~~~~~b~~~~~~~", 1, 90.0, sub(0.4))
+    sc.reese(low, 26u32, 26u32, "4~~~5~~~........", "a~~~a~~~........", 1, 90.0, sub(0.2))
+    // The tube still hums.
+    sc.reese(low, 27u32, 27u32, "1~~~~~~~~~~~~~~~", "9~~~~~~~~~~~~~~~", 1, 90.0, sub(0.12))
+    sc.reese(low, 28u32, 28u32, "1~~~~~~~~~......", "7~~~~~~~~~......", 1, 60.0, sub(0.0))
+
+    let booms: [(u64, f32); 7] = [(OOPS, 0.75), (LOGO, 0.8), (TITLE, 0.4), (BLOCKS + 2, 0.4), (OPEN, 0.5), (WRITTEN, 0.55), (END, 0.6)]
+    for i in 0..7 { sc.boom(audio.BoomSpec { at_ns: beat(booms[i].0), midi: 23.0 + 12.0, vel: booms[i].1, decay_ms: 520.0, grit: 0.45 }) }
+    sc.tail_fade(beat(LAST) - ms(1300))
+    sc.bounce_raw(audio.KitBank.empty())
+}
+
+/// B minor around the censor's tone, which is almost a B itself.
+priv fn note_hz(degree: u64) -> f64 { let hz: [f64; 8] = [493.9, 587.3, 659.3, 740.0, 880.0, 987.8, 1174.7, 1318.5]; hz[degree % 8] }
+
+priv fn effects(mut f: audio.sfx.Track) {
+    // The switch, the tube, the lamps.
+    f.clack(ms(330), 2u32, 60.0, 0.2, 0.22)
+    f.glide_tone(ms(350), 420.0, 90.0, 1900.0, 0.0, 0.0, 0.05)
+    f.sub_lock(ms(360), 110.0, 48.0, 260.0, 0.26)
+    f.clack(ms(715), 1u32, 34.0, -0.3, 0.20)
+    f.lock_hit(ms(1740), 120.0, 0.0, .Accent)
+    f.sweep(ms(8640), 420.0, 220.0, 700.0, 1.0, -0.2, 0.2, 0.08)
+    // The bar.
+    f.sweep(beat(OOPS) - ms(150), 150.0, 2400.0, 300.0, 1.2, 0.0, 0.0, 0.22)
+    f.stamp_thunk(beat(OOPS), 0.0, 0.5)
+    f.proof_stamp(beat(OOPS), .Hero)
+    // Five cells fill up.
+    let climb: [u64; 5] = [0, 1, 3, 4, 5]
+    for i in 0..5 { f.chime(beat(LOGO) + i * ms(80), note_hz(climb[i]), 240.0, 0.25, -0.5 + 0.25 * i.to_f32(), 0.13) }
+    let bars: [u64; 20] = [
+        TITLE * 2, TITLE * 2 + 2, TITLE * 2 + 4, TITLE * 2 + 6, FILMS * 2, SONGS * 2, PHOTOS * 2, TYPE * 2, TYPE * 2 + 1, BLOCKS * 2, BLOCKS * 2 + 1, BIG * 2, BIG * 2 + 2, NO * 2, NO * 2 + 5
+        OPEN * 2, OPEN * 2 + 2, WRITTEN * 2, WRITTEN * 2 + 2, QUIT * 2
+    ]
+    for i in 0..20 {
+        let side: f32 = if i % 2 == 0 { -0.35 } else { 0.35 }
+        f.wipe_zip(half(bars[i]), 210.0, side, 0.26)
+        f.lock_hit(half(bars[i]) + ms(215), 180.0 + 20.0 * (i % 3).to_f64(), side, .Tactile)
+    }
+    f.wipe_zip(beat(QUIT + 2), 210.0, 0.3, 0.2)
+    f.wipe_zip(beat(QUIT + 3), 210.0, -0.3, 0.2)
+    // Typing.
+    for i in 0..14 { f.key_press(beat(FILMS) + half(1) + i * ms(48), -0.2 + 0.02 * i.to_f32(), .Tactile) }
+    f.key_press(beat(FILMS + 2), 0.2, .Accent)
+    for i in 0..3 {
+        let (text, from, to) = TYPED[i]
+        let each = (half(to - from) - ms(110)) / text.len()
+        for j in 0..text.len() { f.key_press(beat(TYPE) + half(from) + j * each, -0.2 + 0.03 * j.to_f32(), .Tactile) }
+        f.key_press(beat(TYPE) + half(to), 0.2, .Accent)
+        f.chime(beat(TYPE) + half(to) + ms(20), note_hz(3 + i), 180.0, 0.25, 0.2, 0.10)
+    }
+    // The home row is a small organ.
+    let pipes: [u64; 4] = [3, 0, 2, 5]
+    for i in 0..11 {
+        let (when, which) = STROKES[i]
+        let at = beat(HANDS) + half(when)
+        f.key_press(at - ms(8), -0.4 + 0.27 * which.to_f32(), .Accent)
+        f.glide_tone(at, 150.0, note_hz(pipes[which]), note_hz(pipes[which]), -0.4 + 0.27 * which.to_f32(), -0.4 + 0.27 * which.to_f32(), 0.15)
+    }
+    for i in 1..11 { f.glide_tone(beat(SPEED) + half(STEPS[i].0), 120.0, note_hz(STEPS[i].1), note_hz(STEPS[i].1), 0.0, 0.0, 0.13) }
+    f.sweep(beat(BLOCKS + 2) - ms(60), 260.0, 5200.0, 700.0, 0.8, 0.5, -0.2, 0.14)
+    f.stamp_thunk(beat(NO + 6), 0.0, 0.4)
+    // `:q`, Enter, and the tube goes dark.
+    f.key_press(beat(QUIT + 5), -0.1, .Accent)
+    f.key_press(beat(QUIT + 5) + half(1), 0.1, .Accent)
+    f.key_press(beat(QUIT + 6) - ms(6), 0.2, .Hero)
+    f.glide_tone(beat(QUIT + 6), 330.0, 1600.0, 60.0, 0.0, 0.0, 0.16)
+    f.sub_lock(beat(QUIT + 6), 130.0, 40.0, 300.0, 0.4)
+    f.clack(beat(QUIT + 6) + ms(370), 1u32, 30.0, 0.0, 0.14)
+    // The mark, and its bar.
+    f.lock_hit(beat(END), 160.0, 0.0, .Hero)
+    f.sweep(beat(END + 1) - ms(120), 120.0, 2400.0, 400.0, 1.2, 0.0, 0.0, 0.12)
+    f.stamp_thunk(beat(END + 1), 0.0, 0.34)
+    for i in 0..23 { f.key_tick(beat(END + 2) + i * ms(14), -0.3 + 0.026 * i.to_f32(), 0.07) }
+}
+
+/// Mix everything to one file. Slow, so it is done once: remove the file to do it again.
+priv fn bake(path: str) needs { std.sys.Fs, std.sys.Stdio } fails { bloodshot.Error } {
+    let mix = bloodshot.MixGraph.new(beat(LAST), 48000u32)
+    let teller = wav("narrator")?
+    let said = narrator_lines()
+    for i in 0..said.len() { mix.add_voice(teller, said[i].at, said[i].from, said[i].to, 0.0) }
+    let set = wav("terminal")?
+    let all = lines()
+    for i in 0..5 { mix.add_voice(set, all[i].at, all[i].from, all[i].to, -0.5) }
+    // The word is cut out, not only covered.
+    mix.add_voice(set, all[5].at, all[5].from, ms(8535), -0.5)
+    mix.add_voice(set, all[5].at + ms(9035) - all[5].from, ms(9035), all[5].to, -0.5)
+    mix.add_music(score(), 0, 0, beat(LAST), -3.5)
+    effects(mut mix.foley)
+    mix.foley.mix_buffer(tone(TONE_MS), beat(OOPS), -9.0)
+    mix.foley.mix_buffer(tone(720), beat(BARS), -11.0)
+    mix.foley.mix_buffer(tone(430), beat(NO + 6), -9.0)
+    mix.foley.mix_buffer(tone(110), beat(END + 1), -12.0)
+    mix.music_duck = bloodshot.DuckConfig { depth_db: -6.0, release_ms: 150.0 }
+    mix.duck = bloodshot.DuckConfig { depth_db: -2.5, release_ms: 110.0 }
+    mix.set_reverb_sends(0.04, 0.0, 0.08)
+    mix.target_lufs = -14.0
+    mix.max_dbtp = -1.3
+    let done = mix.bounce_report()
+    std.sys.Stdio.eprintln("mix: voice ${done.report.voice_rms_dbfs} music ${done.report.music_rms_dbfs} effects ${done.report.foley_rms_dbfs} dBFS, clipped ${done.report.clipped_samples}")
+    bloodshot.write_wav_i16(path, done.buffer)?
+}

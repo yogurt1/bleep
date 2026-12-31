@@ -1,0 +1,95 @@
+/// A promo for `bleep`, in Bloodshot.
+/// 3D cold open, then a television test card, color by color, on a 125 BPM clock.
+namespace bloodshot.bleep_promo
+
+/// Recordings of the player, made by `record.py`.
+@derive(Copy)
+pub struct Plates {
+    priv film: bloodshot.VideoPlate
+    priv song: bloodshot.VideoPlate
+    priv photo: bloodshot.VideoPlate
+    priv hands: bloodshot.VideoPlate
+    priv speed: bloodshot.VideoPlate
+    priv typed: bloodshot.VideoPlate
+    priv blocks: bloodshot.VideoPlate
+}
+
+pub struct Promo { priv studio: Studio, priv kind: Type, priv plates: Plates, priv reel: bool }
+
+impl bloodshot.Painter for Promo {
+    fn draw(r: Promo, sample: bloodshot.Sample, mut stage: bloodshot.Stage, mut v: ui.View<bloodshot.PreviewMsg>) {
+        let t = sample.t_ns
+        v.stack("root", ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Fill }) { mut v =>
+            if r.reel || t < beat(BARS) { card_open3d(r.studio, t, r.reel, mut stage, mut v) }
+            else if t < beat(LOGO) { card_bars(r.kind, t, mut stage, mut v) }
+            else if t < beat(TITLE) { card_logo(r.kind, t, mut stage, mut v) }
+            else if t < beat(FILMS) { card_title(r.kind, t, mut stage, mut v) }
+            else if t < beat(SONGS) { card_films(r.kind, r.plates, t, mut stage, mut v) }
+            else if t < beat(PHOTOS) { card_songs(r.kind, r.plates, t, mut stage, mut v) }
+            else if t < beat(HANDS) { card_photos(r.kind, r.plates, t, mut stage, mut v) }
+            else if t < beat(SPEED) { card_hands(r.kind, r.plates, t, mut stage, mut v) }
+            else if t < beat(TYPE) { card_speed(r.kind, r.plates, t, mut stage, mut v) }
+            else if t < beat(BLOCKS) { card_type(r.kind, r.plates, t, mut stage, mut v) }
+            else if t < beat(BIG) { card_blocks(r.kind, r.plates, t, mut stage, mut v) }
+            else if t < beat(NO) { card_big(r.kind, t, mut stage, mut v) }
+            else if t < beat(OPEN) { card_no(r.kind, t, mut stage, mut v) }
+            else if t < beat(WRITTEN) { card_open(r.kind, t, mut stage, mut v) }
+            else if t < beat(QUIT) { card_written(r.kind, t, mut stage, mut v) }
+            else if t < beat(END) { card_quit(r.kind, t, mut stage, mut v) }
+            else { card_end(r.kind, t, mut stage, mut v) }
+        }
+    }
+}
+
+pub fn film(plates: Plates, reel: bool) -> bloodshot.Scene<Promo> needs { std.sys.Fs, std.sys.Stdio, bloodshot.TextHost } fails { bloodshot.Error } {
+    if !bloodshot.register_font_file("${DIR}RubikMonoOne-Regular.ttf", HEAVY) || !bloodshot.register_font_file("${DIR}IBMPlexMono-Medium.ttf", MONO) {
+        fail bloodshot.err(bloodshot.ErrorKind.Verify, "the fonts are missing")
+    }
+    let g = bloodshot.Geometry3D {}
+    let studio = Studio.new(mut g)?
+    let sound = "target/bleep_promo_mix.wav"
+    if !reel && !(std.sys.Fs.exists(sound) ?? false) { bake(sound)? }
+    let seq = bloodshot.Seq.new()
+    let _ = seq.beat("Open")
+    let len = if reel { beat(32) } else { beat(LAST) }
+    seq.seek(len)
+    bloodshot.Scene<Promo> {
+        title: "bleep", duration_ns: len, tl: seq.compile_timeline()?
+        spec: bloodshot.CanvasSpec.hd1080p60()
+        geometry: move g
+        rig: Promo { studio: move studio, kind: Type.new()?, plates, reel }
+        audio: if reel { [] } else { [bloodshot.AudioClip.single(sound)] }
+        fonts: [bloodshot.FontSpec { slot: MONO, spec: "${DIR}IBMPlexMono-Medium.ttf" }]
+        whips: if reel { [] } else { whip_list() }
+        cuts: if reel { [] } else { cut_list() }
+    }
+}
+
+priv fn run() -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio, std.sys.Clock, ui.WindowHost, bloodshot.Host, bloodshot.TextHost } fails { bloodshot.Error } {
+    let film_v = bloodshot.VideoSource.open("${DIR}rec/film.mp4")?
+    defer film_v.close()
+    let song_v = bloodshot.VideoSource.open("${DIR}rec/song.mp4")?
+    defer song_v.close()
+    let photo_v = bloodshot.VideoSource.open("${DIR}rec/photo.mp4")?
+    defer photo_v.close()
+    let hands_v = bloodshot.VideoSource.open("${DIR}rec/hands.mp4")?
+    defer hands_v.close()
+    let speed_v = bloodshot.VideoSource.open("${DIR}rec/speed.mp4")?
+    defer speed_v.close()
+    let typed_v = bloodshot.VideoSource.open("${DIR}rec/typed.mp4")?
+    defer typed_v.close()
+    let blocks_v = bloodshot.VideoSource.open("${DIR}rec/blocks.mp4")?
+    defer blocks_v.close()
+    let plates = Plates {
+        film: film_v.plate(), song: song_v.plate(), photo: photo_v.plate(), hands: hands_v.plate()
+        speed: speed_v.plate(), typed: typed_v.plate(), blocks: blocks_v.plate()
+    }
+    // `BLEEP_REEL=1` gives the take that the player plays inside the film.
+    bloodshot.run_cli(film(plates, std.sys.Env.var("BLEEP_REEL") is .Some(_))?)
+}
+
+pub fn main() -> u8 {
+    provide { bloodshot.FilmHost } {
+        try { run()? } catch { e => { std.sys.Stdio.eprintln("bleep: ${e.detail}"); 1u8 } }
+    }
+}

@@ -1,0 +1,372 @@
+/// The flat cards. Each takes the next color of the test card.
+namespace bloodshot.bleep_promo
+
+/// Headlines, shaped once.
+pub struct Type {
+    priv stand: Head
+    priv bleep: Head
+    priv title: Vec<Head>
+    priv films: Head
+    priv songs: Vec<Head>
+    priv photos: Head
+    priv keys: Vec<Head>
+    priv speeds: Vec<Head>
+    priv typed: Vec<Head>
+    priv graphics: Vec<Head>
+    priv problem: Head
+    priv big: Vec<Head>
+    priv no: Vec<Head>
+    priv open: Vec<Head>
+    priv written: Vec<Head>
+    priv quit: Vec<Head>
+}
+
+pub fn Type.new() -> Type needs { bloodshot.TextHost } fails { bloodshot.Error } {
+    Type {
+        stand: heavy("PLEASE STAND BY", 54.0)?
+        bleep: heavy("BLEEP", 186.0)?
+        title: [heavy("IT PLAYS", 92.0)?, heavy("MEDIA", 92.0)?, heavy("IN YOUR", 92.0)?, heavy("TERMINAL.", 92.0)?]
+        films: heavy("FILMS.", 88.0)?
+        songs: [heavy("S", 92.0)?, heavy("O", 92.0)?, heavy("N", 92.0)?, heavy("G", 92.0)?, heavy("S", 92.0)?]
+        photos: heavy("PHOTOS.", 88.0)?
+        keys: [heavy("H", 62.0)?, heavy("J", 62.0)?, heavy("K", 62.0)?, heavy("L", 62.0)?]
+        speeds: [heavy("0.25", 150.0)?, heavy("0.5", 150.0)?, heavy("0.75", 150.0)?, heavy("1", 150.0)?, heavy("1.25", 150.0)?, heavy("1.5", 150.0)?, heavy("1.75", 150.0)?, heavy("2", 150.0)?]
+        typed: [heavy("OR JUST", 62.0)?, heavy("TYPE.", 62.0)?]
+        graphics: [heavy("NO", 122.0)?, heavy("GRAPHICS?", 122.0)?]
+        problem: heavy("NO PROBLEM.", 76.0)?
+        big: [heavy("4K HDR", 146.0)?, heavy("60 FPS", 146.0)?]
+        no: [heavy("NO WINDOW.", 78.0)?, heavy("NO NETWORK.", 78.0)?, heavy("NO", 78.0)?, heavy("STUPID", 78.0)?, heavy("TRACKING.", 78.0)?]
+        open: [heavy("OPEN", 158.0)?, heavy("SOURCE.", 158.0)?]
+        written: [heavy("WRITTEN", 132.0)?, heavy("IN BLOOD.", 132.0)?]
+        quit: [heavy("AND YES,", 84.0)?, heavy("YOU CAN", 84.0)?, heavy("QUIT.", 84.0)?]
+    }
+}
+
+/// The sign of the film: a bar runs over the line and leaves its letters behind.
+priv fn reveal(mut st: bloodshot.Stage, mut v: ui.View<bloodshot.PreviewMsg>, key: str, h: Head, x: f32, y: f32, t: u64, at: u64, ink: ui.Color, bar: ui.Color) {
+    if t < at { return }
+    let u = since(t, at)
+    let w = h.width()
+    let head = w * out(u, 0.0, 0.10)
+    let tail = w * go(u, 0.07, 0.22)
+    // Letters appear one by one, whole.
+    let n: u64 = 0
+    while n + 1 < h.left.len() && h.left[n + 1] <= tail + 0.02 * h.cell { n += 1 }
+    if n > 0 { h.draw(mut st, x, y, 1.0, ink, 0, n) }
+    if n + 1 < h.left.len() && head > h.left[n] {
+        let pad = h.cap() * 0.16
+        st.layer_begin(v, bloodshot.gpu.LayerTransform.identity())
+        slab(mut v, "$key bar", x + h.left[n], y - h.cap() - pad, head - h.left[n], h.cap() + 2.0 * pad, 0.0, bar)
+        st.layer_end(v)
+    }
+}
+
+/// The mark: the terminal's face behind a censor's bar. 100 units high, centred on `x`, `y`.
+priv fn mark(mut st: bloodshot.Stage, mut v: ui.View<bloodshot.PreviewMsg>, key: str, x: f32, y: f32, k: f32, wide: f32, blink: f32, bar: f32) {
+    slab(mut v, "$key shell", x - 62.0 * k, y - 50.0 * k, 124.0 * k, 100.0 * k, 22.0 * k, GREY)
+    slab(mut v, "$key tube", x - 50.0 * k, y - 39.0 * k, 100.0 * k, 78.0 * k, 15.0 * k, BLACK)
+    let h = 25.0 * k * wide * (1.0 - 0.9 * blink)
+    slab(mut v, "$key left", x - 22.0 * k, y - 12.0 * k - h * 0.5, 11.0 * k, h, 1.0, AMBER)
+    slab(mut v, "$key right", x + 11.0 * k, y - 12.0 * k - h * 0.5, 11.0 * k, h, 1.0, AMBER)
+    if bar < 1.0 {
+        st.bleed_begin(v)
+        st.layer_begin(v, bloodshot.gpu.LayerTransform { ty: -170.0 * k * bar, rotate_deg: 4.0 + 24.0 * bar, anchor_x: x, anchor_y: y + 17.0 * k })
+        slab(mut v, "$key bar", x - 74.0 * k, y + 7.0 * k, 148.0 * k, 20.0 * k, 0.0, WHITE)
+        st.layer_end(v)
+        st.bleed_end(v)
+    }
+}
+
+/// A terminal window with the recorded player in it.
+priv fn window(mut st: bloodshot.Stage, mut v: ui.View<bloodshot.PreviewMsg>, key: str, name: str, x: f32, y: f32, w: f32, plate: bloodshot.VideoPlate, at: u64) {
+    let h = w * 864.0 / 1530.0
+    slab(mut v, "$key frame", x - 7.0, y - 25.0, w + 14.0, h + 32.0, 9.0, BLACK)
+    note(mut v, mut st, "$key name", name, x + 5.0, y - 21.0, 12.0, ui.Color.srgb(150u8, 150u8, 156u8, 1.0))
+    st.video(plate, at, ui.Rect.new(x, y, w, h), 1.0)
+}
+
+/// How a window comes in: it is there with the beat, and settles. A window that crosses the
+/// whole frame drags its stripes over it, and that flashes.
+priv fn rise(mut st: bloodshot.Stage, v: ui.View<bloodshot.PreviewMsg>, t: u64, at: u64, turn: f32) {
+    let u = spring(since(t, at), 3.4, 0.62)
+    let big = lerp(1.07, 1.0, u)
+    st.bleed_begin(v)
+    st.layer_begin(v, bloodshot.gpu.LayerTransform { ty: 34.0 * (1.0 - u), sx: big, sy: big, rotate_deg: turn * (1.0 - u), anchor_x: 480.0, anchor_y: 300.0 })
+}
+priv fn risen(mut st: bloodshot.Stage, v: ui.View<bloodshot.PreviewMsg>) {
+    st.layer_end(v)
+    st.bleed_end(v)
+}
+
+/// White on black fades in over a few frames: small print should not blink.
+priv fn soft(ink: ui.Color, t: u64, at: u64) -> ui.Color { ui.Color { r: ink.r, g: ink.g, b: ink.b, a: ink.a * out(since(t, at), 0.0, 0.14) } }
+
+priv fn card_bars(k: Type, t: u64, mut st: bloodshot.Stage, mut v: ui.View<bloodshot.PreviewMsg>) {
+    ground(mut v, "bg", BLACK)
+    let w: f32 = 960.0 / 7.0
+    for i in 0..7 {
+        slab(mut v, "a$i", w * i.to_f32(), 0.0, w + 0.5, 362.0, 0.0, bar_color(i))
+        let low = if i % 2 == 1 { BLACK } else { bar_color(6 - i) }
+        slab(mut v, "b$i", w * i.to_f32(), 362.0, w + 0.5, 46.0, 0.0, low)
+    }
+    slab(mut v, "c0", 0.0, 408.0, 170.0, 132.0, 0.0, ui.Color.srgb(0u8, 33u8, 76u8, 1.0))
+    slab(mut v, "c1", 170.0, 408.0, 170.0, 132.0, 0.0, WHITE)
+    slab(mut v, "c2", 340.0, 408.0, 170.0, 132.0, 0.0, ui.Color.srgb(50u8, 0u8, 106u8, 1.0))
+    let line = k.stand
+    st.layer_begin(v, bloodshot.gpu.LayerTransform.identity())
+    slab(mut v, "plate", 480.0 - line.width() * 0.5 - 30.0, 176.0, line.width() + 60.0, 92.0, 0.0, BLACK)
+    line.middle(mut st, 480.0, 222.0, 1.0, WHITE)
+    st.layer_end(v)
+}
+
+priv fn card_logo(k: Type, t: u64, mut st: bloodshot.Stage, mut v: ui.View<bloodshot.PreviewMsg>) {
+    ground(mut v, "bg", BLACK)
+    let at = beat(LOGO)
+    let line = k.bleep
+    let x = 480.0 - line.width() * 0.5
+    let u = since(t, at)
+    let zoom = 1.0 + 0.03 * u
+    st.layer_begin(v, bloodshot.gpu.LayerTransform { sx: zoom, sy: zoom, anchor_x: 480.0, anchor_y: 270.0 })
+    let w = line.cell
+    for i in 0..5 { if u >= 0.08 * i.to_f32() { line.draw(mut st, x, 270.0 + line.cap() * 0.5, 1.0, bar_color(i + 1), i, i + 1) } }
+    st.layer_end(v)
+    // Letter by letter, like a level meter that fills up.
+    for i in 0..5 {
+        let from = 0.08 * i.to_f32()
+        let q = ui.clamp01((u - from) / 0.16)
+        if u < from || q >= 1.0 { continue }
+        st.layer_begin(v, bloodshot.gpu.LayerTransform.identity())
+        slab(mut v, "cell$i", x + w * i.to_f32(), 270.0 - 86.0, w, 172.0 * (1.0 - q * q), 0.0, bar_color(i + 1))
+        st.layer_end(v)
+    }
+}
+
+priv fn card_title(k: Type, t: u64, mut st: bloodshot.Stage, mut v: ui.View<bloodshot.PreviewMsg>) {
+    ground(mut v, "bg", GREY)
+    let at: [u64; 4] = [beat(TITLE), beat(TITLE + 1), beat(TITLE + 2), beat(TITLE + 3)]
+    for i in 0..4 { reveal(mut st, mut v, "t$i", k.title[i], 56.0, 128.0 + 116.0 * i.to_f32(), t, at[i], BLACK, BLACK) }
+}
+
+/// `$ bleep film.mkv`, typed.
+priv fn prompt(mut st: bloodshot.Stage, mut v: ui.View<bloodshot.PreviewMsg>, key: str, x: f32, y: f32, size: f32, text: str, t: u64, at: u64, each_ms: u64) {
+    note(mut v, mut st, "$key sign", "$", x, y, size, GREEN)
+    let n = if t < at { 0 } else { std.num.min((t - at) / ms(each_ms), text.len()) }
+    if n > 0 { note(mut v, mut st, "$key text", text[0..n], x + size * 1.2, y, size, WHITE) }
+    slab(mut v, "$key cursor", x + size * (1.2 + 0.6 * n.to_f32()), y + size * 0.16, size * 0.56, size * 1.06, 0.0, WHITE)
+}
+
+priv fn card_films(k: Type, p: Plates, t: u64, mut st: bloodshot.Stage, mut v: ui.View<bloodshot.PreviewMsg>) {
+    ground(mut v, "bg", YELLOW)
+    reveal(mut st, mut v, "films", k.films, 140.0, 98.0, t, beat(FILMS), BLACK, BLACK)
+    rise(mut st, v, t, beat(FILMS), 3.0)
+    let enter = beat(FILMS + 2)
+    if t < enter {
+        slab(mut v, "frame", 133.0, 121.0, 694.0, 416.0, 9.0, BLACK)
+        note(mut v, mut st, "name", "a terminal", 145.0, 125.0, 12.0, ui.Color.srgb(150u8, 150u8, 156u8, 1.0))
+        prompt(mut st, mut v, "cmd", 152.0, 156.0, 24.0, "bleep film.mkv", t, beat(FILMS) + half(1), 48)
+    } else { window(mut st, mut v, "w", "bleep film.mkv", 140.0, 146.0, 680.0, p.film, t - enter + ms(280)) }
+    risen(mut st, v)
+}
+
+priv fn card_songs(k: Type, p: Plates, t: u64, mut st: bloodshot.Stage, mut v: ui.View<bloodshot.PreviewMsg>) {
+    ground(mut v, "bg", CYAN)
+    for i in 0..5 { reveal(mut st, mut v, "s$i", k.songs[i], 838.0, 112.0 + 98.0 * i.to_f32(), t, beat(SONGS) + i * ms(60), BLACK, BLACK) }
+    rise(mut st, v, t, beat(SONGS), -3.0)
+    window(mut st, mut v, "w", "bleep 1khz.mp3", 46.0, 74.0, 746.0, p.song, t - beat(SONGS) + ms(400))
+    risen(mut st, v)
+}
+
+priv fn card_photos(k: Type, p: Plates, t: u64, mut st: bloodshot.Stage, mut v: ui.View<bloodshot.PreviewMsg>) {
+    ground(mut v, "bg", GREEN)
+    rise(mut st, v, t, beat(PHOTOS), 3.0)
+    window(mut st, mut v, "w", "bleep photo.jpg", 62.0, 38.0, 836.0, p.photo, t - beat(PHOTOS) + ms(400))
+    risen(mut st, v)
+    let line = k.photos
+    st.layer_begin(v, bloodshot.gpu.LayerTransform.identity())
+    let u = out(since(t, beat(PHOTOS)), 0.12, 0.2)
+    slab(mut v, "plate", 0.0, 426.0, (line.width() + 96.0) * u, 100.0, 0.0, BLACK)
+    st.layer_end(v)
+    if u >= 0.98 { st.layer_begin(v, bloodshot.gpu.LayerTransform.identity()); line.draw(mut st, 56.0, 476.0 + line.cap() * 0.5, 1.0, WHITE); st.layer_end(v) }
+}
+
+/// Which key goes down when, in half beats after `HANDS`. The recording has the same list.
+priv const STROKES: [(u64, u64); 11] = [(4, 3), (5, 3), (6, 0), (7, 3), (8, 1), (9, 1), (10, 1), (11, 2), (12, 2), (13, 2), (14, 3)]
+
+priv fn card_hands(k: Type, p: Plates, t: u64, mut st: bloodshot.Stage, mut v: ui.View<bloodshot.PreviewMsg>) {
+    ground(mut v, "bg", MAGENTA)
+    rise(mut st, v, t, beat(HANDS), -2.0)
+    window(mut st, mut v, "w", "bleep film.mkv", 196.0, 38.0, 568.0, p.hands, t - beat(HANDS) + ms(400))
+    risen(mut st, v)
+    let does = ["back 5 s", "quieter", "louder", "on 5 s"]
+    st.bleed_begin(v)
+    for i in 0..4 {
+        let from = beat(HANDS) + i * ms(70)
+        let u = spring(since(t, from), 4.2, 0.62)
+        let press: f32 = 0.0
+        for j in 0..11 {
+            let (when, which) = STROKES[j]
+            if which == i { press = std.num.max<f32>(press, hump(since(t, beat(HANDS) + half(when)) + 0.03, 0.0, 0.17)) }
+        }
+        let x = 196.0 + 145.5 * i.to_f32()
+        let low = 260.0 * (1.0 - u)
+        st.layer_begin(v, bloodshot.gpu.LayerTransform { ty: low })
+        slab(mut v, "side$i", x, 410.0, 131.0, 94.0, 12.0, ui.Color.srgb(96u8, 4u8, 74u8, 1.0))
+        st.layer_end(v)
+        st.layer_begin(v, bloodshot.gpu.LayerTransform { ty: low + 9.0 * press })
+        slab(mut v, "cap$i", x, 398.0, 131.0, 92.0, 12.0, if press > 0.4 { YELLOW } else { BLACK })
+        let line = k.keys[i]
+        line.middle(mut st, x + 65.5, 432.0, 1.0, if press > 0.4 { BLACK } else { WHITE })
+        center(mut v, mut st, "does$i", does[i], x + 65.5, 461.0, 14.0, if press > 0.4 { BLACK } else { ui.Color.srgb(190u8, 190u8, 196u8, 1.0) })
+        st.layer_end(v)
+    }
+    st.bleed_end(v)
+}
+
+/// Speeds as half beats after `SPEED`: three steps down, a rest, and all the way up.
+priv const STEPS: [(u64, u64); 11] = [(0, 3), (2, 2), (3, 1), (4, 0), (8, 1), (9, 2), (10, 3), (11, 4), (12, 5), (13, 6), (14, 7)]
+
+priv fn speed_at(t: u64) -> (u64, u64) {
+    let now = STEPS[0]
+    for i in 0..11 { if t >= beat(SPEED) + half(STEPS[i].0) { now = STEPS[i] } }
+    (now.1, beat(SPEED) + half(now.0))
+}
+
+priv fn card_speed(k: Type, p: Plates, t: u64, mut st: bloodshot.Stage, mut v: ui.View<bloodshot.PreviewMsg>) {
+    ground(mut v, "bg", BLACK)
+    let (n, at) = speed_at(t)
+    // The test card as a scale: a bar for every quarter.
+    for i in 0..8 {
+        let on = i <= n
+        let u = if on && i == n { spring(since(t, at), 5.0, 0.6) } else { 1.0 }
+        let full = 60.0 + 47.0 * i.to_f32()
+        let h = if on { full * lerp(0.7, 1.0, u) } else { 6.0 }
+        slab(mut v, "bar$i", 40.0 + 45.0 * i.to_f32(), 500.0 - h, 38.0, h, 0.0, if on { if i == 7 { WHITE } else { bar_color(i) } } else { ui.Color.srgb(60u8, 60u8, 66u8, 1.0) })
+    }
+    window(mut st, mut v, "w", "bleep film.mkv", 436.0, 66.0, 482.0, p.speed, t - beat(SPEED) + ms(400))
+    let line = k.speeds[n]
+    let s = 1.0 + 0.08 * std.f32.exp(0.0 - since(t, at) * 16.0)
+    line.draw(mut st, 436.0, 500.0, s * 0.86, WHITE)
+}
+
+/// What is typed, and the beats at which each line starts and runs.
+priv const TYPED: [(str, u64, u64); 3] = [(":50%", 5, 8), (":speed 2", 9, 12), (":subtitles off", 12, 15)]
+
+priv fn card_type(k: Type, p: Plates, t: u64, mut st: bloodshot.Stage, mut v: ui.View<bloodshot.PreviewMsg>) {
+    ground(mut v, "bg", BLUE)
+    reveal(mut st, mut v, "a", k.typed[0], 40.0, 84.0, t, beat(TYPE), WHITE, BLACK)
+    reveal(mut st, mut v, "b", k.typed[1], 40.0, 152.0, t, beat(TYPE) + half(1), WHITE, BLACK)
+    rise(mut st, v, t, beat(TYPE), 2.0)
+    window(mut st, mut v, "w", "bleep film.mkv", 446.0, 48.0, 484.0, p.typed, t - beat(TYPE) + ms(400))
+    risen(mut st, v)
+    slab(mut v, "line", 0.0, 392.0, 960.0, 112.0, 0.0, BLACK)
+    let shown = ""
+    let done = false
+    for i in 0..3 {
+        let (text, from, to) = TYPED[i]
+        let a = beat(TYPE) + half(from)
+        if t < a { continue }
+        let each = (half(to - from) - ms(110)) / text.len()
+        let n = std.num.min((t - a) / each + 1, text.len())
+        shown = text[0..n].clone()
+        done = t >= beat(TYPE) + half(to)
+    }
+    if shown == "" { shown = ":" }
+    note(mut v, mut st, "typed", shown, 40.0, 408.0, 62.0, if done { YELLOW } else { WHITE })
+    if !done { slab(mut v, "cursor", 40.0 + 37.2 * letters(shown), 416.0, 35.0, 66.0, 0.0, WHITE) }
+}
+
+priv fn card_blocks(k: Type, p: Plates, t: u64, mut st: bloodshot.Stage, mut v: ui.View<bloodshot.PreviewMsg>) {
+    let turn = beat(BLOCKS + 2)
+    if t < turn {
+        ground(mut v, "bg", GREY)
+        reveal(mut st, mut v, "a", k.graphics[0], 40.0, 250.0, t, beat(BLOCKS), BLACK, BLACK)
+        reveal(mut st, mut v, "b", k.graphics[1], 40.0, 400.0, t, beat(BLOCKS) + half(1), BLACK, BLACK)
+        return
+    }
+    ground(mut v, "bg", BLACK)
+    // 120x34 cells are four points higher than the frame. The picture loses them, not the text.
+    st.bleed_begin(v)
+    st.video(p.blocks, t - turn + ms(500), ui.Rect.new(0.0, -4.0, 960.0, 544.0), 1.0)
+    st.bleed_end(v)
+    let line = k.problem
+    let u = out(since(t, turn), 0.14, 0.2)
+    st.layer_begin(v, bloodshot.gpu.LayerTransform.identity())
+    slab(mut v, "plate", 960.0 - (line.width() + 84.0) * u, 40.0, (line.width() + 84.0) * u, 92.0, 0.0, BLACK)
+    st.layer_end(v)
+    if u >= 0.98 { st.layer_begin(v, bloodshot.gpu.LayerTransform.identity()); line.draw(mut st, 960.0 - line.width() - 42.0, 86.0 + line.cap() * 0.5, 1.0, WHITE); st.layer_end(v) }
+}
+
+priv fn card_big(k: Type, t: u64, mut st: bloodshot.Stage, mut v: ui.View<bloodshot.PreviewMsg>) {
+    ground(mut v, "bg", YELLOW)
+    reveal(mut st, mut v, "a", k.big[0], 40.0, 226.0, t, beat(BIG), BLACK, BLACK)
+    reveal(mut st, mut v, "b", k.big[1], 40.0, 398.0, t, beat(BIG + 1), BLACK, BLACK)
+    note(mut v, mut st, "how", "3840x2160, HEVC, HDR10. Measured on an Apple M3 Max.", 44.0, 440.0, 20.0, soft(BLACK, t, beat(BIG + 1) + half(1)))
+}
+
+priv fn card_no(k: Type, t: u64, mut st: bloodshot.Stage, mut v: ui.View<bloodshot.PreviewMsg>) {
+    ground(mut v, "bg", CYAN)
+    reveal(mut st, mut v, "a", k.no[0], 40.0, 130.0, t, beat(NO), BLACK, BLACK)
+    reveal(mut st, mut v, "b", k.no[1], 40.0, 242.0, t, beat(NO + 2) + half(1), BLACK, BLACK)
+    let at = beat(NO + 5)
+    if t < at { return }
+    k.no[2].draw(mut st, 40.0, 354.0, 1.0, BLACK)
+    if t < beat(NO + 6) { return }
+    // This one stays covered.
+    let line = k.no[3]
+    let x = 40.0 + k.no[2].width() + 0.5 * line.cell
+    slab(mut v, "word", x, 354.0 - line.cap() - 12.0, line.width() * out(since(t, beat(NO + 6)), 0.0, 0.10), line.cap() + 24.0, 0.0, BLACK)
+    reveal(mut st, mut v, "c", k.no[4], 40.0, 466.0, t, beat(NO + 7), BLACK, BLACK)
+}
+
+priv fn card_open(k: Type, t: u64, mut st: bloodshot.Stage, mut v: ui.View<bloodshot.PreviewMsg>) {
+    ground(mut v, "bg", GREEN)
+    reveal(mut st, mut v, "a", k.open[0], 36.0, 226.0, t, beat(OPEN), BLACK, BLACK)
+    reveal(mut st, mut v, "b", k.open[1], 36.0, 404.0, t, beat(OPEN + 1), BLACK, BLACK)
+    note(mut v, mut st, "how", "GPL-3.0-or-later. macOS and Linux.", 42.0, 446.0, 22.0, soft(BLACK, t, beat(OPEN + 2)))
+}
+
+priv fn card_written(k: Type, t: u64, mut st: bloodshot.Stage, mut v: ui.View<bloodshot.PreviewMsg>) {
+    ground(mut v, "bg", RED)
+    reveal(mut st, mut v, "a", k.written[0], 40.0, 226.0, t, beat(WRITTEN), WHITE, BLACK)
+    reveal(mut st, mut v, "b", k.written[1], 40.0, 380.0, t, beat(WRITTEN + 1), WHITE, BLACK)
+    note(mut v, mut st, "how", "It is a programming language. Nobody was hurt.", 44.0, 424.0, 22.0, soft(WHITE, t, beat(WRITTEN + 2)))
+}
+
+priv fn card_quit(k: Type, t: u64, mut st: bloodshot.Stage, mut v: ui.View<bloodshot.PreviewMsg>) {
+    ground(mut v, "bg", BLACK)
+    let s = since(t, beat(QUIT + 6))
+    // The tube goes dark: a line, a point, nothing.
+    if s > 0.42 { return }
+    let flat = go(s, 0.0, 0.17)
+    let thin = go(s, 0.17, 0.2)
+    st.layer_begin(v, bloodshot.gpu.LayerTransform { sx: lerp(1.0, 0.006, thin), sy: lerp(1.0, 0.007, flat), anchor_x: 480.0, anchor_y: 270.0 })
+    slab(mut v, "blue", 0.0, 0.0, 960.0, 540.0, 0.0, if flat > 0.5 { WHITE } else { BLUE })
+    if flat < 0.5 {
+        reveal(mut st, mut v, "a", k.quit[0], 40.0, 120.0, t, beat(QUIT), WHITE, BLACK)
+        reveal(mut st, mut v, "b", k.quit[1], 40.0, 222.0, t, beat(QUIT + 2), WHITE, BLACK)
+        reveal(mut st, mut v, "c", k.quit[2], 40.0, 324.0, t, beat(QUIT + 3), WHITE, BLACK)
+        slab(mut v, "line", 0.0, 392.0, 960.0, 112.0, 0.0, BLACK)
+        let n: u64 = if t >= beat(QUIT + 5) + half(1) { 2 } else if t >= beat(QUIT + 5) { 1 } else { 0 }
+        if n > 0 { note(mut v, mut st, "typed", ":q"[0..n], 40.0, 408.0, 62.0, WHITE) }
+        slab(mut v, "cursor", 40.0 + 37.2 * n.to_f32(), 416.0, 35.0, 66.0, 0.0, WHITE)
+    }
+    st.layer_end(v)
+}
+
+priv fn card_end(k: Type, t: u64, mut st: bloodshot.Stage, mut v: ui.View<bloodshot.PreviewMsg>) {
+    ground(mut v, "bg", BLACK)
+    let u = since(t, beat(END))
+    let line = k.bleep
+    let scale: f32 = 0.62
+    let w = line.width() * scale
+    let x = 480.0 - (w + 210.0) * 0.5
+    let blink = std.num.max<f32>(hump(u, 1.3, 0.14), hump(u, 2.75, 0.14))
+    let h = since(t, beat(END + 1))
+    let bar = if h >= 0.0 { 0.05 * std.f32.exp(0.0 - h * 13.0) * std.f32.sin(h * 34.0).abs() } else { ui.clamp01(0.0 - h / 0.12) }
+    let on = spring(u, 4.6, 0.62)
+    if on > 0.02 { mark(mut st, mut v, "mark", x + 92.0, 214.0, 1.5 * on, if h > 0.0 && h < 0.5 { 1.35 } else { 1.0 }, blink, bar) }
+    if u >= 0.24 { line.draw(mut st, x + 210.0, 214.0 + line.cap() * scale * 0.5, scale, WHITE, 0, 1 + ((u - 0.24) / 0.05).to_u64()) }
+    for i in 0..7 { slab(mut v, "s$i", 960.0 / 7.0 * i.to_f32(), 524.0, 137.6 * out(u, 0.1 + 0.05 * i.to_f32(), 0.2), 16.0, 0.0, bar_color(i)) }
+    center(mut v, mut st, "url", "github.com/yogurt1/bleep", 480.0, 338.0, 30.0, soft(WHITE, t, beat(END + 2)))
+    center(mut v, mut st, "run", "$ bleep anything", 480.0, 396.0, 20.0, soft(ui.Color.srgb(160u8, 160u8, 168u8, 1.0), t, beat(END + 3)))
+}

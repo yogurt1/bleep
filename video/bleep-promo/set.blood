@@ -1,0 +1,372 @@
+/// The cold open: an old terminal in front of a test card, and what it thinks of us.
+/// One scene unit is about 10 cm. The terminal stands on y = 0 and looks along +z.
+namespace bloodshot.bleep_promo
+
+priv fn v3(x: f32, y: f32, z: f32) -> bloodshot.V3 { bloodshot.v3(x, y, z) }
+
+/// The middle of the glass.
+priv const FACE_Y: f32 = 1.22
+priv const FACE_Z: f32 = 0.50
+priv const GLASS_W: f32 = 0.80
+priv const GLASS_H: f32 = 0.56
+priv const MOUTH_BARS: u64 = 11
+
+pub struct Studio {
+    priv shell: bloodshot.MeshId
+    priv bezel: bloodshot.MeshId
+    priv glass: bloodshot.MeshId
+    priv cell: bloodshot.MeshId
+    priv cap: bloodshot.MeshId
+    priv legends: Vec<bloodshot.MeshId>
+    priv censor: bloodshot.MeshId
+    priv stripe: bloodshot.MeshId
+    priv floor: bloodshot.MeshId
+    priv lamp: bloodshot.MeshId
+    priv knob: bloodshot.MeshId
+    priv card: bloodshot.MeshId
+}
+
+priv fn capsule(mut m: bloodshot.Mesh3D, a: bloodshot.V3, b: bloodshot.V3, r: f32) {
+    m.push_tube(a, b, bloodshot.TubeOptions { r0: r, r1: r, segments: 16, cap: false })
+    m.push_mesh(bloodshot.Mesh3D.sphere(r, 16), bloodshot.Transform3D.at(a))
+    m.push_mesh(bloodshot.Mesh3D.sphere(r, 16), bloodshot.Transform3D.at(b))
+}
+
+/// A line through points of the plane z = 0.
+priv fn pen(points: [(f32, f32)], r: f32) -> bloodshot.Mesh3D {
+    let m = bloodshot.Mesh3D {}
+    for i in 1..points.len {
+        let (ax, ay) = points[i - 1]
+        let (bx, by) = points[i]
+        capsule(mut m, v3(ax, ay, 0.0), v3(bx, by, 0.0), r)
+    }
+    m
+}
+
+/// A rectangle whose corners are a superellipse, as picture tubes have them.
+priv fn tube_edge(q: f32, w: f32, h: f32, n: f32 = 5.0) -> (f32, f32) {
+    let c = std.f32.cos(q)
+    let s = std.f32.sin(q)
+    let k = std.f32.pow(std.f32.pow(c.abs(), n) + std.f32.pow(s.abs(), n), -1.0 / n)
+    (w * c * k, h * s * k)
+}
+
+priv fn outline(w: f32, h: f32) -> Vec<bloodshot.Point2> {
+    let out: Vec<bloodshot.Point2> = []
+    for i in 0..96 { let (x, y) = tube_edge(6.2831853 * i.to_f32() / 96.0, w, h); out.push(bloodshot.pt2(x, y)) }
+    out
+}
+
+/// The front of the box: lower at the chin, with round corners.
+priv fn box_outline() -> Vec<bloodshot.Point2> {
+    let out: Vec<bloodshot.Point2> = []
+    for i in 0..160 { let (x, y) = tube_edge(6.2831853 * i.to_f32() / 160.0, 1.06, 0.89, 11.0); out.push(bloodshot.pt2(x, y - 0.10)) }
+    out
+}
+
+/// How far the glass bulges at a point of it, in fractions of its half sides.
+priv fn bulge(u: f32, v: f32) -> f32 { 0.075 * (1.0 - 0.5 * (u * u + v * v)) }
+
+priv fn tube_glass() -> bloodshot.Mesh3D {
+    let m = bloodshot.Mesh3D {}
+    m.vertex(v3(0.0, 0.0, bulge(0.0, 0.0)), v3(0.0, 0.0, 1.0), 0.5, 0.5)
+    for ring in 1..13 {
+        for i in 0..96 {
+            let (x, y) = tube_edge(6.2831853 * i.to_f32() / 96.0, GLASS_W * 1.04, GLASS_H * 1.05)
+            let k = ring.to_f32() / 12.0
+            let u = x * k / GLASS_W
+            let v = y * k / GLASS_H
+            m.vertex(v3(x * k, y * k, bulge(u, v)), v3(0.075 * u / GLASS_W, 0.075 * v / GLASS_H, 1.0).unit(), 0.5 + 0.5 * u, 0.5 + 0.5 * v)
+        }
+    }
+    for i in 0..96 {
+        let j = (i + 1) % 96
+        m.triangle(0, 1 + i, 1 + j)
+        for ring in 0..11 {
+            let a = 1 + 96 * ring
+            m.triangle(a + i, a + 96 + i, a + 96 + j)
+            m.triangle(a + i, a + 96 + j, a + j)
+        }
+    }
+    m
+}
+
+pub fn Studio.new(mut g: bloodshot.Geometry3D) -> Studio fails { bloodshot.Error } {
+    let shell = bloodshot.Mesh3D {}
+    // Four sides around the tube, the box behind it, a foot, and a chin for the keys.
+    let front = bloodshot.Mesh3D.extrude_polygon(
+        box_outline(), [outline(GLASS_W + 0.05, GLASS_H + 0.05)]
+        bloodshot.ExtrudeOptions { depth: 0.34, bevel: 0.06, bevel_segments: 6u32 }
+    )
+    shell.push_mesh(front, bloodshot.Transform3D.at(v3(0.0, FACE_Y, 0.46)))
+    shell.push_beveled_aabb(v3(-0.96, 0.32, -0.55), v3(0.96, 1.92, 0.36), 0.1, 6)
+    shell.push_beveled_aabb(v3(-0.72, 0.52, -1.05), v3(0.72, 1.74, -0.42), 0.14, 6)
+    shell.push_beveled_aabb(v3(-0.62, 0.0, -0.45), v3(0.62, 0.12, 0.40), 0.05, 5)
+    shell.push_beveled_aabb(v3(-0.34, 0.06, -0.25), v3(0.34, 0.36, 0.22), 0.04, 4)
+    let bezel = bloodshot.Mesh3D.extrude_polygon(outline(GLASS_W + 0.075, GLASS_H + 0.075), [outline(GLASS_W, GLASS_H)], bloodshot.ExtrudeOptions { depth: 0.12, bevel: 0.022, bevel_segments: 5u32 })
+    let cell = bloodshot.Mesh3D {}
+    cell.push_beveled_aabb(v3(-0.5, -0.5, -0.5), v3(0.5, 0.5, 0.5), 0.02, 2)
+    let cap = bloodshot.Mesh3D {}
+    cap.push_beveled_aabb(v3(-0.115, -0.095, 0.0), v3(0.115, 0.095, 0.11), 0.03, 5)
+    let censor = bloodshot.Mesh3D {}
+    censor.push_beveled_aabb(v3(-1.24, -0.18, -0.05), v3(1.24, 0.18, 0.05), 0.012, 3)
+    let stripe = bloodshot.Mesh3D {}
+    stripe.push_beveled_aabb(v3(-0.5, 0.0, -0.1), v3(0.5, 1.0, 0.0), 0.004, 2)
+    let r: f32 = 0.0085
+    let j = pen([(0.012, 0.022), (0.012, -0.045), (-0.004, -0.062), (-0.024, -0.058)], r)
+    j.push_mesh(bloodshot.Mesh3D.sphere(0.0125, 16), bloodshot.Transform3D.at(v3(0.012, 0.052, 0.0)))
+    // h, j, k, l
+    let legends: Vec<bloodshot.MeshId> = [
+        g.add(pen([(-0.03, 0.05), (-0.03, -0.05), (-0.03, 0.0), (-0.01, 0.018), (0.012, 0.018), (0.028, 0.0), (0.028, -0.05)], r)),
+        g.add(move j),
+        g.add(pen([(-0.026, 0.05), (-0.026, -0.05), (-0.026, -0.012), (0.026, 0.022), (-0.006, 0.002), (0.028, -0.05)], r)),
+        g.add(pen([(-0.014, 0.05), (0.0, 0.05), (0.0, -0.038), (0.014, -0.05), (0.024, -0.05)], r)),
+    ]
+    Studio {
+        shell: g.add(move shell), bezel: g.add(move bezel), glass: g.add(tube_glass()), cell: g.add(move cell), cap: g.add(move cap), legends
+        censor: g.add(move censor), stripe: g.add(move stripe)
+        floor: g.add(bloodshot.Mesh3D.cyclorama(60.0, 14.0, -9.0, 2.0, 16.0))
+        lamp: g.add(bloodshot.Mesh3D.sphere(0.03, 24))
+        knob: g.add(bloodshot.Mesh3D.lathe([bloodshot.profile3d(0.0, 0.0), bloodshot.profile3d(0.075, 0.0), bloodshot.profile3d(0.07, 0.07), bloodshot.profile3d(0.055, 0.085), bloodshot.profile3d(0.0, 0.085)], 48))
+        card: g.add(bloodshot.Mesh3D.panel())
+    }
+}
+
+/// The mouth at film time `t`, 0 to 1.
+priv fn mouth(t: u64) -> f32 {
+    let all = lines()
+    for i in 0..6 {
+        let p = all[i]
+        if t < p.at || t >= p.at + (p.to - p.from) { continue }
+        let f = ((t - p.at + p.from).to_f64() * 60.0 / 1_000_000_000.0).to_f32()
+        let k = f.to_u64()
+        if k + 1 >= 586 { return 0.0 }
+        return lerp(MOUTH[k].to_f32(), MOUTH[k + 1].to_f32(), f - k.to_f32()) / 99.0
+    }
+    0.0
+}
+
+@derive(Copy)
+priv struct Act {
+    root: bloodshot.Transform3D
+    /// The tube: 0 is off, 1 a point, 2 a line, 3 the whole picture.
+    on: f32
+    open: f32
+    /// Eyes: how tall, how far they lean towards each other, and where they look.
+    tall: f32
+    cross: f32
+    look_x: f32
+    look_y: f32
+    /// Where the censor's bar is: 1 far above, 0 on the mouth.
+    bar: f32
+    smile: f32 = 0.0
+}
+
+priv fn act(t: u64) -> Act {
+    let s = bloodshot.secs(t)
+    let hit = bloodshot.secs(beat(OOPS))
+    let h = s - hit
+    let voice = mouth(t)
+    // It nods on loud words, sighs over its days, and comes closer when it has had enough.
+    let hello = hump(s, 1.32, 0.42)
+    let sigh = go(s, 4.55, 0.5) - go(s, 6.2, 0.45)
+    let angry = go(s, 6.35, 0.6)
+    let lunge = go(s, 8.62, 0.5)
+    let knock = if h > 0.0 { std.f32.exp(0.0 - h * 6.0) * std.f32.sin(h * 30.0) } else { 0.0 }
+    let nod = 0.035 * voice * (1.0 + angry)
+    let pitch = -0.10 * hello + 0.10 * sigh + 0.05 * angry + 0.10 * lunge + nod + 0.09 * knock
+    let yaw = 0.16 * hump(s, 3.3, 1.2) - 0.20 * hump(s, 4.6, 0.9) + 0.20 * hump(s, 5.45, 0.9) - 0.14 * hump(s, 6.6, 1.9)
+    let roll = 0.05 * std.f32.sin(s * 1.9) * (1.0 - angry) + 0.07 * hump(s, 1.3, 0.9) - 0.05 * hump(s, 7.1, 1.3)
+    let hop = 0.13 * hello + 0.05 * hump(s, 8.62, 0.3)
+    let sy = 1.0 + 0.02 * voice - 0.05 * hump(s, 1.74, 0.22) - 0.05 * sigh - (if h > 0.0 { 0.1 * std.f32.exp(0.0 - h * 9.0) } else { 0.0 })
+    let sx = 1.0 / std.f32.sqrt(sy)
+    let root = bloodshot.Transform3D.at(v3(0.0, hop, 0.42 * lunge)).yaw(yaw).pitch(pitch).rotated_about(v3(0.0, 0.0, 1.0), roll).scaled(sx, sy, sx)
+    // Cursors blink. These do it when it suits them.
+    let shut = std.num.max<f32>(std.num.max<f32>(hump(s, 1.05, 0.13), hump(s, 2.9, 0.13)), std.num.max<f32>(hump(s, 4.45, 0.14), hump(s, 6.2, 0.16)))
+    let stare = if h > 0.0 { 0.42 * spring(h, 4.0, 0.4) } else { 0.0 }
+    // It looks at the bar, then at us.
+    let down = if h > 0.0 { out(s, hit + 0.16, 0.14) - out(s, hit + 0.62, 0.14) } else { 0.0 }
+    Act {
+        root
+        on: 3.0 * ui.clamp01((s - 0.34) / 0.42)
+        open: voice
+        tall: (1.0 - 0.94 * shut) * (1.0 - 0.42 * sigh - 0.20 * angry * (1.0 - ui.clamp01(h * 20.0))) + stare
+        cross: 0.30 * angry * (1.0 - ui.clamp01(h * 12.0))
+        look_x: 0.05 * hump(s, 3.4, 1.1) - 0.07 * hump(s, 4.7, 0.8) + 0.07 * hump(s, 5.5, 0.8)
+        look_y: -0.02 * sigh - 0.085 * down
+        bar: if h > 0.0 { 0.035 * std.f32.exp(0.0 - h * 13.0) * std.f32.sin(h * 34.0).abs() } else { 1.0 - std.f32.pow(ui.clamp01((h + 0.13) / 0.13), 1.6) }
+    }
+}
+
+/// The other take: the same terminal, happy at last. The player plays it in the rest of the film.
+priv fn dance(t: u64) -> Act {
+    let s = bloodshot.secs(t)
+    // Every other beat: a faster dance flashes, and flashes can hurt people.
+    let b = s / 0.96
+    let n = std.f32.floor(b)
+    let u = b - n
+    let hit = std.f32.exp(0.0 - u * 5.0)
+    let side = if n.to_u64() % 2 == 0 { 1.0 } else { -1.0 }
+    // It swings from one side to the other, and is lowest on the beat.
+    let swing = side * (1.0 - 2.0 * go(u, 0.42, 0.58))
+    let hop = 0.13 * hump(u, 0.12, 0.86)
+    let sy = 1.0 - 0.09 * hit + 0.05 * hump(u, 0.2, 0.7)
+    let sx = 1.0 / std.f32.sqrt(sy)
+    let turn = 0.26 * std.f32.sin(s * 0.82)
+    let blink = std.num.max<f32>(hump(s % 2.6, 0.7, 0.14), hump(s % 3.7, 2.9, 0.14))
+    Act {
+        root: bloodshot.Transform3D.at(v3(0.11 * swing, hop, 0.0)).yaw(turn).pitch(0.05 * hit).rotated_about(v3(0.0, 0.0, 1.0), -0.12 * swing).scaled(sx, sy, sx)
+        on: 3.0, open: 0.25 + 0.75 * hit, tall: (0.84 + 0.2 * hit) * (1.0 - 0.94 * blink), cross: -0.16, look_x: 0.03 * swing, look_y: 0.01, bar: 1.0, smile: 1.0
+    }
+}
+
+priv fn dance_view(s: f32) -> bloodshot.Camera3D {
+    let q = 0.42 * std.f32.sin(s * 0.42)
+    let far = 6.3 + 0.5 * std.f32.cos(s * 0.6)
+    let eye = v3(far * std.f32.sin(q), 1.35 + 0.35 * std.f32.sin(s * 0.5), far * std.f32.cos(q))
+    bloodshot.Camera3D.photograph(eye, v3(0.0, 1.08, 0.2), v3(0.0, FACE_Y, FACE_Z).sub(eye).length(), 0.24, 0.45, 2.8)
+}
+
+/// Pixels thrown up on every other beat, in the colors of the card.
+priv fn confetti(r: Studio, mut s: bloodshot.Scene3D, t: f32, dt: f32, tint: [bloodshot.V3; 7]) {
+    for i in 0..60 {
+        let every: f32 = 1.92
+        let from = every * hash01(i * 3 + 1) * 0.12 + 0.96 * (i % 2).to_f32()
+        if t < from { continue }
+        let age = (t - from) % every
+        let round = ((t - from) / every).to_u64()
+        let k = i * 31 + round * 977
+        let q = 6.2831853 * hash01(k + 5)
+        let vx = (0.5 + 1.7 * hash01(k + 6)) * std.f32.cos(q)
+        let vz = (0.4 + 1.2 * hash01(k + 7)) * std.f32.sin(q) - 0.5
+        let vy = 5.0 + 2.4 * hash01(k + 8)
+        let spin = 5.0 * (hash01(k + 9) - 0.5)
+        let size = 0.05 + 0.06 * hash01(k + 10)
+        let place = confetti_at(vx, vy, vz, age, spin, size)
+        let next = confetti_at(vx, vy, vz, age + dt, spin, size)
+        s.moving_instance(r.cell, place, next, bloodshot.Material3D { albedo: tint[1 + k % 6].mul(0.9), roughness: 0.45, clearcoat: 0.4 })
+    }
+}
+
+priv fn confetti_at(vx: f32, vy: f32, vz: f32, age: f32, spin: f32, size: f32) -> bloodshot.Transform3D {
+    let y = vy * age - 0.5 * 7.4 * age * age
+    bloodshot.Transform3D.at(v3(vx * age * 1.3, y, -1.3 + vz * age)).yaw(spin * age).rotated_about(v3(0.6, 0.0, 0.8), spin * 1.7 * age).scaled(size, size, size)
+}
+
+priv fn view(s: f32) -> bloodshot.Camera3D {
+    let push = go(s, 0.55, 1.5)
+    let close = go(s, 6.35, 1.6)
+    let near = go(s, 8.55, 0.7)
+    let h = s - bloodshot.secs(beat(OOPS))
+    // One push and back. A fast shake would make the stripes flicker.
+    let shake = if h > 0.0 { std.f32.exp(0.0 - h * 7.0) * 0.10 } else { 0.0 }
+    let drift = 0.10 * std.f32.sin(s * 0.55)
+    let eye = v3(lerp(-1.5, -0.75, push) + 0.95 * close - 0.12 * near + drift, lerp(1.0, 1.42, push) - 0.22 * close + shake * std.f32.sin(h * 13.0), lerp(7.6, 6.0, push) - 0.75 * close - 0.1 * near)
+    let aim = v3(shake * 0.3 * std.f32.sin(h * 11.0), lerp(1.02, 0.94, push) - 0.03 * near, 0.3)
+    let focus = v3(0.0, FACE_Y, FACE_Z + 0.5 * near).sub(eye).length()
+    bloodshot.Camera3D.photograph(eye, aim, focus, 0.24, 0.47, 2.8)
+}
+
+priv fn seat(a: bloodshot.Transform3D, x: f32, y: f32, z: f32) -> bloodshot.Transform3D { bloodshot.Transform3D.compose(a, bloodshot.Transform3D.at(v3(x, y, z))) }
+
+/// The light of the tube.
+priv fn phosphor(k: f32) -> bloodshot.Material3D { bloodshot.Material3D { albedo: v3(0.02, 0.02, 0.01), roughness: 0.6, emission: v3(3.6, 2.35, 0.10).mul(k) } }
+
+/// One lit cell on the glass: its place and size, before and after the shutter.
+priv fn cell(r: Studio, mut s: bloodshot.Scene3D, a: Act, b: Act, p: [f32; 5], q: [f32; 5], k: f32) {
+    let za = FACE_Z + bulge(p[0] / GLASS_W, p[1] / GLASS_H)
+    let zb = FACE_Z + bulge(q[0] / GLASS_W, q[1] / GLASS_H)
+    let axis = v3(0.0, 0.0, 1.0)
+    s.moving_instance(
+        r.cell, seat(a.root, p[0], FACE_Y + p[1], za).rotated_about(axis, p[4]).scaled(p[2], p[3], 0.012)
+        seat(b.root, q[0], FACE_Y + q[1], zb).rotated_about(axis, q[4]).scaled(q[2], q[3], 0.012), phosphor(k)
+    )
+}
+
+priv fn eye(a: Act, side: f32) -> [f32; 5] { [0.235 * side + a.look_x - 0.02 * side * a.cross, 0.145 + a.look_y, 0.125, 0.27 * a.tall, side * a.cross] }
+
+priv fn mouth_bar(a: Act, i: u64, t: u64) -> [f32; 5] {
+    let u = (i.to_f32() - 5.0) / 5.5
+    // Every bar follows the voice in its own way, as a level meter does.
+    let own = 0.55 + 0.45 * std.f32.sin(bloodshot.secs(t) * (17.0 + 5.0 * hash01(i)) + 6.0 * hash01(i + 40))
+    [0.052 * (i.to_f32() - 5.0) + a.look_x * 0.5, -0.20 + a.smile * (0.11 * u * u - 0.03), 0.034, 0.030 + 0.25 * a.open * (1.0 - u * u) * own, 0.0]
+}
+
+priv fn draw_studio(r: Studio, t: u64, reel: bool, mut st: bloodshot.Stage) {
+    let s = bloodshot.secs(t)
+    let dt = st.shutter_s
+    let t2 = t + ms((dt * 1000.0).to_u64())
+    let a = if reel { dance(t) } else { act(t) }
+    let b = if reel { dance(t2) } else { act(t2) }
+    // The room gets light from the tube first, then the lamps come on.
+    let room = if reel { 1.0 } else { 0.05 + 0.95 * out(s, 0.72, 0.9) }
+    st.scene3d.begin_shutter(if reel { dance_view(s) } else { view(s) }, if reel { dance_view(s + dt) } else { view(s + dt) }, bloodshot.Trace3D {
+        spp: 40u32, bounces: 6u32, denoise_passes: 3u32, coverage_filter: 0.5
+        environment: v3(0.010, 0.010, 0.013).mul(room), exposure: 1.7, firefly_limit: 10.0
+    })
+    let still = bloodshot.Transform3D {}
+    let plastic = bloodshot.Material3D { albedo: v3(0.80, 0.78, 0.72), roughness: 0.40, clearcoat: 0.25, coat_roughness: 0.25 }
+    let dark = bloodshot.Material3D { albedo: v3(0.030, 0.030, 0.034), roughness: 0.35, clearcoat: 0.5, coat_roughness: 0.15 }
+    let glass = bloodshot.Material3D { albedo: v3(0.008, 0.010, 0.010), roughness: 0.25, clearcoat: 1.0, coat_roughness: 0.03 }
+    st.scene3d.instance(r.floor, still, bloodshot.Material3D { albedo: v3(0.022, 0.022, 0.027), roughness: 0.22, clearcoat: 0.6, coat_roughness: 0.10 })
+    // The test card behind it.
+    let tint: [bloodshot.V3; 7] = [v3(0.62, 0.62, 0.62), v3(0.88, 0.66, 0.0), v3(0.0, 0.58, 0.66), v3(0.0, 0.50, 0.07), v3(0.72, 0.008, 0.42), v3(0.68, 0.005, 0.008), v3(0.01, 0.02, 0.62)]
+    for i in 0..7 {
+        let at = bloodshot.Transform3D.at(v3(1.25 * (i.to_f32() - 3.0), 0.0, -4.6)).scaled(1.25, 5.4, 1.0)
+        st.scene3d.instance(r.stripe, at, bloodshot.Material3D { albedo: tint[i], roughness: 0.5, emission: tint[i].mul(0.55 * room) })
+    }
+    if reel { confetti(r, mut st.scene3d, s, dt, tint) }
+    st.scene3d.moving_instance(r.shell, a.root, b.root, plastic)
+    st.scene3d.moving_instance(r.bezel, seat(a.root, 0.0, FACE_Y, 0.60), seat(b.root, 0.0, FACE_Y, 0.60), dark)
+    st.scene3d.moving_instance(r.glass, seat(a.root, 0.0, FACE_Y, FACE_Z), seat(b.root, 0.0, FACE_Y, FACE_Z), glass)
+    st.scene3d.moving_instance(r.knob, seat(a.root, 0.80, 0.40, 0.62).pitch(1.5707963), seat(b.root, 0.80, 0.40, 0.62).pitch(1.5707963), dark)
+    st.scene3d.moving_instance(r.lamp, seat(a.root, 0.60, 0.40, 0.635), seat(b.root, 0.60, 0.40, 0.635), if s > 0.3 { bloodshot.Material3D { albedo: v3(0.3, 0.01, 0.01), emission: v3(5.0, 0.12, 0.10) } } else { dark })
+    // Four keys on its chin. It types what it says.
+    for i in 0..4 {
+        let x = -0.72 + 0.27 * i.to_f32()
+        let down = 0.055 * (if reel { a.open } else { mouth(t) }) * (if (s * 7.0).to_u64() % 4 == (i * 3) % 4 { 1.0 } else { 0.0 })
+        let key = if i == 0 { bloodshot.Material3D { albedo: v3(0.80, 0.60, 0.0), roughness: 0.4, clearcoat: 0.4 } } else { dark }
+        st.scene3d.moving_instance(r.cap, seat(a.root, x, 0.40, 0.60 - down), seat(b.root, x, 0.40, 0.60 - down), key)
+        let ink = if i == 0 { dark } else { bloodshot.Material3D { albedo: v3(0.75, 0.75, 0.72), roughness: 0.5 } }
+        st.scene3d.moving_instance(r.legends[i], seat(a.root, x, 0.40, 0.709 - down), seat(b.root, x, 0.40, 0.709 - down), ink)
+    }
+    // The tube warms up: a point, a line, a picture.
+    if a.on > 0.0 && a.on < 3.0 {
+        let wide = 0.02 + 1.3 * ui.clamp01(a.on - 1.0) * (1.0 - 0.75 * ui.clamp01(a.on - 2.0))
+        let high = 0.02 + 0.26 * ui.clamp01(a.on - 2.0)
+        let p: [f32; 5] = [0.0, 0.05, wide, high, 0.0]
+        cell(r, mut st.scene3d, a, b, p, p, 1.6)
+    } else if a.on >= 3.0 {
+        cell(r, mut st.scene3d, a, b, eye(a, -1.0), eye(b, -1.0), 1.0)
+        cell(r, mut st.scene3d, a, b, eye(a, 1.0), eye(b, 1.0), 1.0)
+        for i in 0..MOUTH_BARS { cell(r, mut st.scene3d, a, b, mouth_bar(a, i, t), mouth_bar(b, i, t2), 1.0) }
+    }
+    if !reel && s > bloodshot.secs(beat(OOPS)) - 0.13 {
+        let tilt = v3(0.0, 0.0, 1.0)
+        let pa = seat(a.root, 0.0, FACE_Y - 0.25 + 3.4 * a.bar, 0.76).rotated_about(tilt, -0.055 + 0.5 * a.bar)
+        let pb = seat(b.root, 0.0, FACE_Y - 0.25 + 3.4 * b.bar, 0.76).rotated_about(tilt, -0.055 + 0.5 * b.bar)
+        st.scene3d.moving_instance(r.censor, pa, pb, bloodshot.Material3D { albedo: v3(0.006, 0.006, 0.007), roughness: 0.32, clearcoat: 0.7, coat_roughness: 0.12 })
+    }
+    let up = v3(0.0, 1.0, 0.0)
+    st.scene3d.area_light(r.card, v3(-3.4, 4.2, 4.2), v3(0.0, 1.0, 0.2), up, 2.6, 2.6, v3(92.0, 87.0, 78.0).mul(room))
+    st.scene3d.area_light(r.card, v3(4.2, 2.2, 2.4), v3(0.0, 1.0, 0.0), up, 0.8, 3.0, v3(40.0, 43.0, 52.0).mul(room))
+    st.scene3d.area_light(r.card, v3(0.4, 4.6, -2.6), v3(0.0, 1.0, 0.0), up, 3.4, 0.7, v3(58.0, 58.0, 60.0).mul(room))
+}
+
+priv fn card_open3d(r: Studio, t: u64, reel: bool, mut st: bloodshot.Stage, mut v: ui.View<bloodshot.PreviewMsg>) {
+    draw_studio(r, t, reel, mut st)
+    st.set_cinema_grade(bloodshot.gpu.CinemaGrade {
+        log_contrast: 1.06, bloom_threshold: 1.0, bloom_intensity: 0.10, bloom_radius_px: 26.0, vignette: 0.22, halation_intensity: 0.06
+    })
+    if reel { return }
+    for i in 0..6 {
+        let l = spoken(i)
+        if t < l.from || t >= l.to { continue }
+        // As the player shows them: white letters on black cells.
+        let w = (letters(l.text) + 2.0) * 0.6 * 21.0
+        slab(mut v, "sub_bg$i", 480.0 - w * 0.5, 474.0, w, 32.0, 0.0, BLACK)
+        // The word nobody hears: six cells after the seventeenth.
+        if i == 5 { slab(mut v, "word", 480.0 - w * 0.5 + 18.0 * 12.6, 478.0, 6.0 * 12.6, 24.0, 0.0, WHITE) }
+        center(mut v, mut st, "sub$i", l.text, 480.0, 476.0, 21.0, WHITE)
+    }
+}

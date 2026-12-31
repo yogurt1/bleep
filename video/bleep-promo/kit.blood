@@ -1,0 +1,121 @@
+/// Palette, clock, type and flat drawing helpers of the promo.
+/// Stage coordinates: 960 x 540 points.
+namespace bloodshot.bleep_promo
+
+/// The colors of a television test card, in its order. The film goes through them once.
+priv const GREY: ui.Color = ui.Color.srgb(205u8, 205u8, 205u8, 1.0)
+priv const YELLOW: ui.Color = ui.Color.srgb(244u8, 222u8, 0u8, 1.0)
+priv const CYAN: ui.Color = ui.Color.srgb(0u8, 208u8, 220u8, 1.0)
+priv const GREEN: ui.Color = ui.Color.srgb(12u8, 194u8, 76u8, 1.0)
+priv const MAGENTA: ui.Color = ui.Color.srgb(226u8, 24u8, 178u8, 1.0)
+priv const RED: ui.Color = ui.Color.srgb(218u8, 16u8, 24u8, 1.0)
+priv const BLUE: ui.Color = ui.Color.srgb(24u8, 38u8, 222u8, 1.0)
+priv const BLACK: ui.Color = ui.Color.srgb(9u8, 9u8, 12u8, 1.0)
+/// The phosphor of the tube.
+priv const AMBER: ui.Color = ui.Color.srgb(255u8, 206u8, 64u8, 1.0)
+priv const WHITE: ui.Color = ui.Color.srgb(250u8, 250u8, 250u8, 1.0)
+
+priv fn bar_color(i: u64) -> ui.Color { let all = [GREY, YELLOW, CYAN, GREEN, MAGENTA, RED, BLUE]; all[i % 7] }
+
+priv const HEAVY: u8 = 40u8
+priv const MONO: u8 = 41u8
+priv const DIR: str = "src/examples/flagship/bleep_promo/assets/"
+
+/// 125 BPM. Every cut and every hit is on this clock.
+priv fn beat(n: u64) -> u64 { bloodshot.BeatGrid.new(125.0).beat_ns(n) }
+/// Half beats, for hits between two beats.
+priv fn half(n: u64) -> u64 { beat(n) / 2 }
+
+priv fn pt(x: f32, y: f32) -> ui.canvas.Pt { ui.canvas.Pt { x, y } }
+priv fn lerp(a: f32, b: f32, u: f32) -> f32 { a + (b - a) * u }
+
+/// Seconds since `at_ns`, negative before it.
+priv fn since(t_ns: u64, at_ns: u64) -> f32 {
+    if t_ns >= at_ns { bloodshot.secs(t_ns - at_ns) } else { 0.0 - bloodshot.secs(at_ns - t_ns) }
+}
+
+/// Damped spring from 0 to 1, with a small overshoot when `zeta` is below 1.
+priv fn spring(t_s: f32, freq_hz: f32, zeta: f32) -> f32 {
+    if t_s <= 0.0 { return 0.0 }
+    let w = 6.2831853 * freq_hz
+    let z = std.num.min<f32>(zeta, 0.995)
+    let wd = w * std.f32.sqrt(1.0 - z * z)
+    let e = std.f32.exp(0.0 - z * w * t_s)
+    1.0 - e * (std.f32.cos(wd * t_s) + z * w / wd * std.f32.sin(wd * t_s))
+}
+
+priv fn hash01(n: u64) -> f32 {
+    let x = std.f32.sin(n.to_f32() * 12.9898 + 4.1414) * 43758.547
+    x - std.f32.floor(x)
+}
+
+/// A move from one rest to another, quick in the middle.
+priv fn go(s: f32, from: f32, dur: f32) -> f32 { bloodshot.ease_at(bloodshot.Ease.whip(), ui.clamp01((s - from) / dur)) }
+priv fn out(s: f32, from: f32, dur: f32) -> f32 { bloodshot.ease_at(bloodshot.Ease.snap(), ui.clamp01((s - from) / dur)) }
+/// Up and down again once, like a wave.
+priv fn hump(s: f32, from: f32, dur: f32) -> f32 {
+    let u = (s - from) / dur
+    if u <= 0.0 || u >= 1.0 { 0.0 } else { std.f32.sin(3.1415927 * u) }
+}
+
+/// A headline. All letters of its face are equally wide, so a black bar covers whole letters.
+/// Only spaces are narrower here than the face has them.
+pub struct Head {
+    priv line: bloodshot.DisplayLine
+    /// Left edge of every letter, and the end of the last one.
+    priv left: Vec<f32>
+    priv cell: f32
+}
+
+priv fn heavy(text: str, size: f32) -> Head needs { bloodshot.TextHost } fails { bloodshot.Error } {
+    let line = bloodshot.DisplayLine.shape(text, bloodshot.DisplayFace { slot: HEAVY, size_pt: size, tracking_em: -0.05 })?
+    let cell = line.width_pt / letters(text)
+    let left: Vec<f32> = []
+    let x: f32 = 0.0
+    for c in text.chars() { left.push(x); x += if c == 32 { 0.5 * cell } else { cell } }
+    left.push(x)
+    Head { line, left, cell }
+}
+
+pub fn Head.width(h: Head) -> f32 { h.left[h.left.len() - 1] }
+pub fn Head.cap(h: Head) -> f32 { h.line.cap_pt }
+
+/// Draws letters `from..to` with the left end of the whole line at `x` and its foot at `y`.
+pub fn Head.draw(h: Head, mut st: bloodshot.Stage, x: f32, y: f32, scale: f32, ink: ui.Color, from: u64 = 0, to: u64 = 99) {
+    h.line.draw_with(mut st, bloodshot.DisplaySpot { x, y, align: 0.0, scale, ink }) { i, _ =>
+        bloodshot.GlyphPose { dx: (h.left[i] - h.cell * i.to_f32()) * scale, alpha: if i >= from && i < to { 1.0 } else { 0.0 } }
+    }
+}
+pub fn Head.middle(h: Head, mut st: bloodshot.Stage, x: f32, y: f32, scale: f32, ink: ui.Color) {
+    h.draw(mut st, x - h.width() * 0.5 * scale, y + h.cap() * 0.5 * scale, scale, ink)
+}
+
+priv fn ground(mut v: ui.View<bloodshot.PreviewMsg>, key: str, ink: ui.Color) { slab(mut v, key, 0.0, 0.0, 960.0, 540.0, 0.0, ink) }
+
+priv fn slab(mut v: ui.View<bloodshot.PreviewMsg>, key: str, x: f32, y: f32, w: f32, h: f32, radius: f32, ink: ui.Color) {
+    if w <= 0.0 || h <= 0.0 { return }
+    let _ = bloodshot.draw_panel(mut v, key, ui.Rect.new(x, y, w, h), bloodshot.PanelSpec { radius, fill: ink })
+}
+
+priv fn letters(text: str) -> f32 {
+    let n: u64 = 0
+    for _ in text.chars() { n += 1 }
+    n.to_f32()
+}
+
+/// Small type. Every letter of the monospaced face is 0.6 em wide, so its box is exact.
+priv fn note(mut v: ui.View<bloodshot.PreviewMsg>, mut st: bloodshot.Stage, key: str, text: str, x: f32, y: f32, size: f32, ink: ui.Color) {
+    if text.len() == 0 || ink.a <= 0.004 { return }
+    let n = letters(text)
+    // The checker measures an arrow by its bytes: leave room for that.
+    let w = (n * 0.6 + (text.len().to_f32() - n) * 0.4) * size + 2.0
+    let h = bloodshot.line_height(size)
+    let g = st.place_at(mut v, key, ui.Rect.new(x, y, w, h))
+    let style = v.style(ui.Style { font: ui.Font.sized(size, MONO), color: .Some(ink) })
+    v.text_box("t", text, ui.Sizing.Fixed { pt: w }, ui.Sizing.Fixed { pt: h }, style)
+    v.end(move g)
+}
+
+priv fn center(mut v: ui.View<bloodshot.PreviewMsg>, mut st: bloodshot.Stage, key: str, text: str, x: f32, y: f32, size: f32, ink: ui.Color) {
+    note(mut v, mut st, key, text, x - letters(text) * 0.3 * size, y, size, ink)
+}
